@@ -41,6 +41,10 @@ sections=[
     "APP_HTACCESS main.test state=empty bytes=0 mode=666\n"
     "APP_ROUTE main.test FRONT https /wp-json/ via=127.0.0.1:443 HTTP 404 type=text/html [NOT FOUND]\n"
     "APP_FINDING main.test FRONT WordPress REST pretty path=404 but query route=200 JSON\n"
+    "SITE INVENTORY SHA256 0123456789abcdef (sorted hostnames only)\n"
+    "SITE RESULT main.test http=301 https=502\n"
+    "SITE RESULT other.test http=NOT_CHECKED https=NOT_CHECKED\n"
+    "SITE HEALTH: both_HTTP_2xx_or_3xx=0 attention=1 incomplete=1\n"
     "SITE SUMMARY: discovered=2 selected=1 skipped=1\n"
     "FRONT http://main.test/ via 127.0.0.1:80 => HTTP 301 total=0.012s\n"
     "FRONT https://main.test/ via 127.0.0.1:443 => HTTP 502 total=0.030s [SERVER ERROR]\n"
@@ -68,6 +72,7 @@ sections=[
     )+"\n"+filler,
     "## INCIDENT — CHANGE EVIDENCE (safe excerpts; timestamps may be missing)\n"
     "626: epoch=unknown systemctl disable httpd --now\n"+filler,
+    "## DATABASES\nDB INVENTORY mysql visible_non_system_schemas=3 sha256=abcdef (names only)\n"+filler,
     "## INCIDENT — STORAGE / MEMORY PRESSURE\n"
     "[!] filesystem >=90%: /dev/sda1 93% /\n"
     "[!] inode usage >=80%: /dev/sda1 85% /\n"+filler,
@@ -105,6 +110,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "captcha_signals=2 plugins=ithemes-security-pro" in output
     assert "component=wordpress-plugins/broken-plugin severity=fatal category=dependency_or_compatibility count=1" in output
     assert "SITE SUMMARY: discovered=2 selected=1 skipped=1" in output
+    assert "SITE INVENTORY SHA256 0123456789abcdef" in output
+    assert "SITE RESULT main.test http=301 https=502" in output
+    assert "SITE HEALTH: both_HTTP_2xx_or_3xx=0 attention=1 incomplete=1" in output
+    assert "DB INVENTORY mysql visible_non_system_schemas=3 sha256=abcdef" in output
     assert "SITE other.test => NOT CHECKED" in output
     assert "systemctl disable httpd --now" in output
     assert "wp_options is marked as crashed" in output and "upstream timed out" in output

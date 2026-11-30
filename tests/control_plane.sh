@@ -88,6 +88,8 @@ audit_cmd() {
     curl)
       [[ " $* " == *" --connect-to "* ]] || fail 'nonlocal panel probe'
       case "${*: -1}" in
+        https://127.0.0.1:7777/) echo "HTTP 000"; return 35;;
+        https://panel.test:7777/) fail "redundant TLS check on HTTP port";;
         https://panel.test:8888/) [[ " $* " != *" -k "* ]] || fail 'TLS verification disabled'; echo 'HTTP 000'; return 60;;
         */license/status) echo 'HTTP 000'; return 28;;
         *) echo 'HTTP 200 total=0.01s';;
@@ -95,10 +97,13 @@ audit_cmd() {
     *) fail "unexpected command: $*";;
   esac
 }
-TCP_FIXTURE="$TCP_LISTEN"
+TCP_FIXTURE="$TCP_LISTEN"$'\nLISTEN 0 511 0.0.0.0:7777 0.0.0.0:* users:(("fastpanel2-ngin",pid=1,fd=9))'
 SKIP_NET=1 SKIP_HTTP=0
 panel=$(audit_panel_health || true)
 contains "$panel" 'PANEL FASTPANEL LOCAL https://127.0.0.1:8888/ => HTTP 200'
+contains "$panel" 'PANEL PROTOCOL FASTPANEL port=7777 plaintext HTTP responded'
+absent "$panel" 'TLS_VERIFY https://panel.test:7777/'
+contains "$panel" 'PANEL FINDING FASTPANEL license/status timeout'
 contains "$panel" 'PANEL FASTPANEL LOCAL https://127.0.0.1:8888/license/status => HTTP 000 [TIMEOUT]'
 contains "$panel" 'PANEL FASTPANEL-backend LOCAL http://127.0.0.1:5501/resource/public/settings'
 contains "$panel" 'TLS_VERIFY https://panel.test:8888/ => HTTP 000 [TLS FAILURE]'
@@ -131,3 +136,44 @@ contains "$packages" 'Depends: mysql-server-core-8.0'
 contains "$packages" '3 upgraded, 0 newly installed, 0 to remove'
 contains "$packages" 'PACKAGE CANDIDATE fastpanel2 installed=1.11 candidate=8.0'
 echo 'PASS: panel custom ports, HTTP/API timeout, IPv4/IPv6 firewall drift, package audit/simulation'
+
+# RPM availability status is cache-only; 100 is normal for updates.
+has() { case "$1" in rpm|dnf|sha256sum) return 0;; *) return 1;; esac; }
+audit_cmd() {
+  case "$1" in
+    rpm) [[ "$2" = -qa && "$3" = --qf ]] || fail 'unexpected rpm query'
+      printf 'fastpanel2 1.11.110-20260305.el8 x86_64\nfastpanel2-nginx 1.10.9-20250403.el8 x86_64\nMariaDB-server 10.6.17-1.el8 x86_64\nother 1-1 x86_64\n';;
+    dnf)
+      [ "$2" = -C ] || fail 'network refresh or noncached dnf operation'
+      case "$3" in
+        check) [ "$4" = --dependencies ] || fail 'not a read-only dependency check';;
+        -q)
+          [ "$4" = check-update ] || fail 'not a read-only update check'
+          [[ " $* " == *" fastpanel2 "* && " $* " == *" MariaDB-server "* ]] || fail 'installed package names missed'
+          if [ "${BAD_CACHE:-0}" = 1 ]; then echo 'Error: cache not available'; return 1; fi
+          printf 'fastpanel2.x86_64 8.0.23-20261129.el8 fastpanel\nfastpanel2-nginx.x86_64 1.10.10-20261121.el8 fastpanel\n'; return 100;;
+        *) fail 'unexpected dnf operation';;
+      esac;;
+    mysql)
+      [[ " $* " == *" --protocol=socket "* && " $* " == *" SELECT HEX(SCHEMA_NAME) FROM INFORMATION_SCHEMA.SCHEMATA "* ]] || fail 'unsafe SQL metadata check'
+      if [ "${DB_DENIED:-0}" = 1 ]; then return 1; fi
+      printf '736974655F62\n736974655F61\n';;
+    *) fail "unexpected command: $*";;
+  esac
+}
+packages=$(audit_package_health || true)
+contains "$packages" 'PACKAGE dnf dependency check exit=0'
+contains "$packages" 'PACKAGE dnf cached update check exit=100'
+contains "$packages" 'PACKAGE CANDIDATE fastpanel2.x86_64 installed=1.11.110-20260305.el8 candidate=8.0.23-20261129.el8 repo=fastpanel'
+BAD_CACHE=1
+packages=$(audit_package_health || true)
+contains "$packages" 'PACKAGE dnf cached update check exit=1'
+contains "$packages" 'Error: cache not available'
+absent "$packages" 'PACKAGE CANDIDATE'
+db=$(audit_mysql_inventory mysql)
+expected=$(printf '736974655F61\n736974655F62\n' | sha256sum | awk '{print $1}')
+contains "$db" "visible_non_system_schemas=2 sha256=$expected"
+absent "$db" '73697465'
+DB_DENIED=1
+contains "$(audit_mysql_inventory mysql)" 'unavailable (local SQL metadata query exit=1'
+echo 'PASS: cached RPM versions and errors; private database schema fingerprint'
