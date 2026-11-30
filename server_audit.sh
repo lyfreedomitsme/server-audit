@@ -358,14 +358,18 @@ audit_number() {
   else echo "$default"; fi
 }
 AUDIT_TIMEOUT=$(audit_number "${AUDIT_TIMEOUT:-12}" 12 120)
+AUDIT_PACKAGE_TIMEOUT=$(audit_number "${AUDIT_PACKAGE_TIMEOUT:-30}" 30 120)
 AUDIT_HISTORY_DAYS=$(audit_number "${AUDIT_HISTORY_DAYS:-7}" 7 90)
 AUDIT_LOG_LINES=$(audit_number "${AUDIT_LOG_LINES:-20}" 20 100)
-AUDIT_MAX_SITES=$(audit_number "${AUDIT_MAX_SITES:-30}" 30 100)
-AUDIT_HTTP_BUDGET=$(audit_number "${AUDIT_HTTP_BUDGET:-120}" 120 900)
+AUDIT_MAX_SITES=$(audit_number "${AUDIT_MAX_SITES:-60}" 60 100)
+AUDIT_HTTP_BUDGET=$(audit_number "${AUDIT_HTTP_BUDGET:-300}" 300 900)
+AUDIT_HTTP_TIMEOUT=$(audit_number "${AUDIT_HTTP_TIMEOUT:-8}" 8 30)
+AUDIT_PANEL_TIMEOUT=$(audit_number "${AUDIT_PANEL_TIMEOUT:-10}" 10 30)
+AUDIT_PANEL_BUDGET=$(audit_number "${AUDIT_PANEL_BUDGET:-120}" 120 300)
 AUDIT_MAX_FILES=$(audit_number "${AUDIT_MAX_FILES:-20}" 20 100)
 AUDIT_BOT_FILES=$(audit_number "${AUDIT_BOT_FILES:-12}" 12 60)
 AUDIT_BOT_LINES=$(audit_number "${AUDIT_BOT_LINES:-2500}" 2500 10000)
-AUDIT_REPORT_LINES=$(audit_number "${AUDIT_REPORT_LINES:-5000}" 5000 20000)
+AUDIT_REPORT_LINES=$(audit_number "${AUDIT_REPORT_LINES:-8000}" 8000 20000)
 AUDIT_DOMAIN="${AUDIT_DOMAIN:-}"
 audit_domain_ok() {
   # HTTP Host/SNI needs an actual DNS hostname, not a wildcard, literal IP,
@@ -648,7 +652,9 @@ audit_http_classify() {
 audit_http() {
   local label="$1" scheme="$2" domain="$3" ip="$4" port="$5"
   local original=80 result rc code
-  local args=(curl -q --noproxy '*' -sS --connect-timeout 2 --max-time 5)
+  # Let the requested curl deadline finish even if the generic command budget is shorter.
+  local AUDIT_TIMEOUT=$((AUDIT_HTTP_TIMEOUT+2))
+  local args=(curl -q --noproxy '*' -sS --connect-timeout 3 --max-time "$AUDIT_HTTP_TIMEOUT")
   [ "$scheme" = https ] && original=443
   if [ "$label" = PUBLIC ]; then
     # Real DNS/CDN path; verification remains enabled.
@@ -661,6 +667,21 @@ audit_http() {
   result=$(audit_cmd "${args[@]}" -o /dev/null -w 'HTTP %{http_code} remote=%{remote_ip} connect=%{time_connect}s total=%{time_total}s\n' "$scheme://$domain/" 2>&1); rc=$?
   code=$(printf '%s\n' "$result" | sed -nE 's/^HTTP ([0-9]{3}).*/\1/p' | tail -n1)
   printf '%s [%s]\n' "$(printf '%s' "$result" | tr '\r\n' ' ' | cut -c1-350)" "$(audit_http_classify "${code:-000}" "$rc")"
+}
+audit_http_status_token() {
+  local line="$1" code=UNKNOWN
+  if [[ "$line" =~ HTTP[[:space:]]([0-9]{3}) ]]; then code=${BASH_REMATCH[1]}; fi
+  case "$line" in
+    *'NO LOCAL LISTENER'*|*'NO MATCHING LISTENER'*) echo NO_LISTENER;;
+    *'ORIGIN BINDING UNKNOWN OR UNAVAILABLE'*) echo ORIGIN_UNKNOWN;;
+    *'NOT CHECKED'*|*'CHECK UNAVAILABLE'*) echo NOT_CHECKED;;
+    *'[TIMEOUT]'*) echo "$code/TIMEOUT";;
+    *'[CONNECT FAILURE]'*) echo "$code/CONNECT_FAILURE";;
+    *'[TLS FAILURE]'*) echo "$code/TLS_FAILURE";;
+    *'[DNS FAILURE]'*) echo "$code/DNS_FAILURE";;
+    *'[TRANSPORT ERROR'*) echo "$code/TRANSPORT_ERROR";;
+    *) echo "$code";;
+  esac
 }
 audit_front_address() {
   local port="$1" address
@@ -956,7 +977,9 @@ audit_path_ok() {
 }
 audit_route_http() {
   local label="$1" scheme="$2" d="$3" ip="$4" port="$5" path="$6" original=80 result rc code type
-  local args=(curl -q --noproxy '*' -sS --connect-timeout 2 --max-time 5)
+  # Let the requested curl deadline finish even if the generic command budget is shorter.
+  local AUDIT_TIMEOUT=$((AUDIT_HTTP_TIMEOUT+2))
+  local args=(curl -q --noproxy '*' -sS --connect-timeout 3 --max-time "$AUDIT_HTTP_TIMEOUT")
   [ "$scheme" = https ] && original=443
   if [ "$label" != PUBLIC ]; then
     args+=(-k --connect-to "$d:$original:$ip:$port")
@@ -1022,7 +1045,7 @@ audit_web() {
     routes=$(printf '%s\n' "$ng" | audit_config_lines)
     if [ -z "$routes" ] || [ "$rc" -ne 0 ]; then
       routes+=$'\n'
-      for f in /www/server/panel/vhost/nginx/*.conf /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf /etc/nginx/vhosts/*/*.conf /home/*/conf/web/*/nginx.conf /usr/local/directadmin/data/users/*/nginx.conf; do
+      for f in /www/server/panel/vhost/nginx/*.conf /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf /etc/nginx/vhosts/*/*.conf /etc/nginx/fastpanel2-sites/*/*.conf /home/*/conf/web/*/nginx.conf /usr/local/directadmin/data/users/*/nginx.conf; do
         [ -f "$f" ] || continue
         routes+=$( { printf '# configuration file %s:\n' "$f"; cat "$f"; } | audit_config_lines)
         routes+=$'\n'
@@ -1058,7 +1081,7 @@ audit_web() {
     records+=$'\n'
     if [ "$apache_rc" -ne 0 ]; then
       echo "[!] Apache -S incomplete; reading known vhost paths (on-disk candidates)."
-      records+=$(for f in /www/server/panel/vhost/apache/*.conf /etc/apache2/sites-enabled/* /etc/apache2/vhosts/*/*.conf /etc/httpd/conf.d/*.conf /home/*/conf/web/*/apache2.conf /usr/local/directadmin/data/users/*/httpd.conf /var/www/vhosts/system/*/conf/httpd.conf /etc/apache2/conf/httpd.conf /usr/local/apache/conf/httpd.conf; do
+      records+=$(for f in /www/server/panel/vhost/apache/*.conf /etc/apache2/sites-enabled/* /etc/apache2/vhosts/*/*.conf /etc/httpd/conf.d/*.conf /etc/apache2/fastpanel2-sites/*/*.conf /etc/httpd/fastpanel2-sites/*/*.conf /home/*/conf/web/*/apache2.conf /usr/local/directadmin/data/users/*/httpd.conf /var/www/vhosts/system/*/conf/httpd.conf /etc/apache2/conf/httpd.conf /usr/local/apache/conf/httpd.conf; do
         [ -f "$f" ] || continue
         awk 'tolower($1)=="servername"{print "primary",$2} tolower($1)=="serveralias"{for(i=2;i<=NF;i++)print "alias",$i}' "$f"
       done)
@@ -1091,8 +1114,15 @@ audit_web() {
   echo "--- SITE INVENTORY (configured hostnames, not proof of live DNS) ---"
   printf 'Discovered %s unique hostnames (including explicit target, if set).\n' "${#AUDIT_DISCOVERED_DOMAINS[@]}"
   for d in "${AUDIT_DISCOVERED_DOMAINS[@]}"; do printf 'SITE %s\n' "$d"; done
+  # A stable digest of the complete deduplicated set, even if HTTP is capped.
+  # Equal digests mean the hostname inventory matches, not that files match.
+  if has sha256sum; then
+    printf 'SITE INVENTORY SHA256 %s (sorted hostnames only)\n' "$(printf '%s\n' "${AUDIT_DISCOVERED_DOMAINS[@]}" | sed '/^$/d' | LC_ALL=C sort -u | sha256sum | awk '{print $1}')"
+  fi
   echo "--- HTTP GET results (local origin; no redirects; local TLS verification disabled) ---"
   local count=0 skipped=0 start_seconds front_ip backend_status
+  local front_http front_https front_result front_code responding=0 attention=0 incomplete=0
+  echo "HTTP limits: names=$AUDIT_MAX_SITES budget=${AUDIT_HTTP_BUDGET}s per_request=${AUDIT_HTTP_TIMEOUT}s (budget checked between sites; bounded requests may finish later)"
   echo "--- Application metadata (read-only; no config secrets, no PHP execution) ---"
   local meta_count=0
   declare -A app_wordpress=()
@@ -1135,6 +1165,7 @@ audit_web() {
       echo "SITE $d => NOT CHECKED (HTTP time budget ${AUDIT_HTTP_BUDGET}s)"
     else
       ((count+=1))
+      front_http=NOT_CHECKED; front_https=NOT_CHECKED
       directives=$(printf '%s\n' "$routes" | audit_nginx_domain_directives "$d")
       if [ -z "$NGINX_BIN" ] && [ -n "$APACHE_BIN" ]; then
         directives+=$'\n'$(printf '%s\n' "$apache_sites" | audit_apache_domain_bindings "$d")
@@ -1154,13 +1185,17 @@ audit_web() {
             if ! printf '%s\n' "$directives" | awk -v p="$p" '$2=="listen"{v=$3;sub(/;$/,"",v);if(v==p||v~(":"p"$"))found=1}END{exit !found}'; then
               echo "APP_NOTE $d $s frontend IP $front_ip is a listener fallback; exact vhost binding not resolved"
             fi
-            audit_http FRONT "$s" "$d" "$front_ip" "$p"
+            front_result=$(audit_http FRONT "$s" "$d" "$front_ip" "$p")
+            printf '%s\n' "$front_result"
+            front_code=$(audit_http_status_token "$front_result")
             app_front="$front_ip"; app_scheme="$s"
           else
             if printf '%s\n' "$TCP_LISTEN" | awk -v p="$p" '$4~(":"p"$"){found=1}END{exit !found}'; then
               echo "FRONT $s://$d/ => ORIGIN BINDING UNKNOWN OR UNAVAILABLE on port $p (not guessed)"
-            else echo "FRONT $s://$d/ => NO LOCAL LISTENER on port $p"; fi
+              front_code=ORIGIN_UNKNOWN
+            else echo "FRONT $s://$d/ => NO LOCAL LISTENER on port $p"; front_code=NO_LISTENER; fi
           fi
+          if [ "$s" = http ]; then front_http=$front_code; else front_https=$front_code; fi
         done
         while IFS= read -r target; do
           if [[ "$target" =~ ^(https?)://(127\.0\.0\.1|localhost):([0-9]{1,5})(/)?\;?$ ]]; then
@@ -1183,10 +1218,18 @@ audit_web() {
           audit_route_pair PUBLIC https "$d" "" 443 "$app_wp" "$start_seconds"
         fi
       fi
+      if [[ "$front_http" =~ ^[23][0-9]{2}$ && "$front_https" =~ ^[23][0-9]{2}$ ]]; then
+        ((responding+=1))
+      elif [ "$front_http" = NOT_CHECKED ] || [ "$front_https" = NOT_CHECKED ]; then
+        ((incomplete+=1))
+      else ((attention+=1)); fi
+      printf 'SITE RESULT %s http=%s https=%s\n' "$d" "$front_http" "$front_https"
       continue
     fi
-    ((skipped+=1))
+    ((skipped+=1)); ((incomplete+=1))
+    printf 'SITE RESULT %s http=NOT_CHECKED https=NOT_CHECKED\n' "$d"
   done
+  echo "SITE HEALTH: both_HTTP_2xx_or_3xx=$responding attention=$attention incomplete=$incomplete (local root responses; redirects and apps not fully verified)"
   echo "APP_SUMMARY automatic WordPress route probes=$app_count skipped by app-site cap=$app_skipped; explicit target prioritized; no login POSTs"
   echo "SITE SUMMARY: discovered=${#AUDIT_DISCOVERED_DOMAINS[@]} selected=$count skipped=$skipped (HTTP results are point-in-time, not full application health)."
   ((skipped==0)) || echo "[!] Raise AUDIT_MAX_SITES/AUDIT_HTTP_BUDGET or set AUDIT_DOMAIN to prioritize specific names."
@@ -1502,7 +1545,8 @@ audit_panel_listener_ports() {
 audit_panel_http() {
   local name="$1" scheme="$2" host="$3" port="$4" address="$5" path="$6" mode="$7"
   local result rc code
-  local args=(curl -q --noproxy '*' -sS --connect-timeout 2 --max-time 6)
+  local AUDIT_TIMEOUT=$((AUDIT_PANEL_TIMEOUT+2))
+  local args=(curl -q --noproxy '*' -sS --connect-timeout 3 --max-time "$AUDIT_PANEL_TIMEOUT")
   # Local diagnostic probe only: separate transport/API response from trust.
   # Never send credentials, store bodies, follow redirects, or use an unknown URL.
   if [ "$mode" = LOCAL ]; then
@@ -1562,13 +1606,13 @@ audit_panel_logs() {
 audit_panel_health() {
   sep "INCIDENT — CONTROL PANEL / HTTP API / TLS"
   local registry name port scheme proc owned address host p path rc probe_count=0 start=$SECONDS
-  local hosts
+  local hosts probe_scheme initial fallback api_result
   local TCP_LISTEN TCP_OK=0
   TCP_LISTEN=$(audit_cmd ss -H -lntp 2>/dev/null) && TCP_OK=1
   registry=$(audit_panel_registry)
   if [ -n "$AUDIT_PANEL_PORT" ]; then registry+=$'\n'"Custom|$AUDIT_PANEL_PORT|https|"; fi
   if [ -z "$registry" ]; then echo "No known panel detected; use AUDIT_PANEL_PORT for a custom panel."; return 0; fi
-  echo "Local probes only; a local 200 is not proof of external reachability or authentication. HTTP/TLS probe budget: about 60 seconds (checked between probes)."
+  echo "Local probes only; a local 200 is not proof of external reachability or authentication. HTTP/TLS probe budget: ${AUDIT_PANEL_BUDGET}s, per request: ${AUDIT_PANEL_TIMEOUT}s (budget checked between probes)."
   echo "TLS verification by IP can fail normally if the certificate is issued for a DNS name; supply AUDIT_PANEL_HOST to check that hostname."
   while IFS='|' read -r name port scheme proc; do
     [ -n "$name" ] || continue
@@ -1583,21 +1627,35 @@ audit_panel_health() {
         if printf '%s\n' "$TCP_LISTEN" | awk -v p="$p" '$4==("[::]:"p)||$4==("[::1]:"p){f=1}END{exit !f}'; then address='[::1]'; fi
       fi
       [ "${SKIP_HTTP:-0}" != 1 ] && has curl || continue
-      ((probe_count+=1)); if [ "$probe_count" -gt 16 ] || (( SECONDS-start >= 60 )); then echo "PANEL probe cap/budget reached"; break; fi
-      audit_panel_http "$name" "$scheme" "$address" "$p" "$address" / LOCAL; rc=$?
-      # Some panels are configured as plain HTTP. No credentials or body.
-      if [ "$rc" = 35 ] && (( SECONDS-start < 60 )); then audit_panel_http "$name" http "$address" "$p" "$address" / LOCAL || true; fi
+      ((probe_count+=1)); if [ "$probe_count" -gt 16 ] || (( SECONDS-start >= AUDIT_PANEL_BUDGET )); then echo "PANEL probe cap/budget reached"; break; fi
+      probe_scheme=$scheme
+      initial=$(audit_panel_http "$name" "$scheme" "$address" "$p" "$address" / LOCAL); rc=$?
+      printf '%s\n' "$initial"
+      # Some panels expose a plain HTTP management/app port (e.g. 7777).
+      if [ "$scheme" = https ] && [ "$rc" = 35 ] && ((SECONDS-start < AUDIT_PANEL_BUDGET)); then
+        fallback=$(audit_panel_http "$name" http "$address" "$p" "$address" / LOCAL); rc=$?
+        printf '%s\n' "$fallback"
+        if [ "$rc" = 0 ] && [[ "$fallback" =~ HTTP[[:space:]][1-5][0-9][0-9] ]]; then
+          probe_scheme=http
+          echo "PANEL PROTOCOL $name port=$p plaintext HTTP responded; HTTPS handshake failed; skipping redundant TLS certificate checks (not proof of panel failure)"
+        fi
+      fi
       if [ "$name" = FASTPANEL ] && { [ "$p" = "$port" ] || [ "$p" = "$AUDIT_PANEL_PORT" ]; }; then
         for path in /resource/public/settings /resource/menu_logo /license/status; do
-          (( SECONDS-start < 60 )) || { echo "PANEL API probe budget reached"; break; }
-          audit_panel_http "$name" https "$address" "$p" "$address" "$path" LOCAL || true
+          (( SECONDS-start < AUDIT_PANEL_BUDGET )) || { echo "PANEL API probe budget reached"; break; }
+          api_result=$(audit_panel_http "$name" "$probe_scheme" "$address" "$p" "$address" "$path" LOCAL || true)
+          printf '%s\n' "$api_result"
+          if [ "$path" = /license/status ] && [[ "$api_result" == *'[TIMEOUT]'* ]]; then
+            echo "PANEL FINDING FASTPANEL license/status timeout: check installed/candidate panel versions and updater logs; not proof of an expired license"
+          fi
         done
       fi
+      [ "$probe_scheme" = https ] || continue
       hosts=$(audit_panel_hostnames "$name")
       [ -n "$hosts" ] || hosts="$address"
       while IFS= read -r host; do
         [ -n "$host" ] || continue
-        (( SECONDS-start < 60 )) || { echo "PANEL TLS probe budget reached"; break; }
+        (( SECONDS-start < AUDIT_PANEL_BUDGET )) || { echo "PANEL TLS probe budget reached"; break; }
         if audit_domain_ok "$host" && [ "${SKIP_NET:-0}" != 1 ] && has getent; then
           local dns
           dns=$(audit_cmd getent ahosts "$host" 2>/dev/null | awk '{print $1}' | sort -u | head -n 6 | paste -sd, -)
@@ -1611,7 +1669,7 @@ audit_panel_health() {
         fi
       done <<< "$hosts"
     done
-    if [ "$name" = FASTPANEL ] && [ "${SKIP_HTTP:-0}" != 1 ] && has curl && (( SECONDS-start < 60 )); then
+    if [ "$name" = FASTPANEL ] && [ "${SKIP_HTTP:-0}" != 1 ] && has curl && (( SECONDS-start < AUDIT_PANEL_BUDGET )); then
       # A root request to the API process can legitimately be 404. Test an actual
       # public endpoint instead, to isolate reverse-proxy vs backend failures.
       if [[ "$(audit_local_port_status 127.0.0.1 5501)" == LISTENER* ]]; then
@@ -1625,7 +1683,8 @@ audit_panel_health() {
 
 audit_package_health() {
   sep "INCIDENT — PACKAGE MANAGER / INTERRUPTED UPDATES"
-  local result rc installed
+  local result rc installed manager
+  local AUDIT_TIMEOUT=$AUDIT_PACKAGE_TIMEOUT
   if has dpkg; then
     result=$(audit_cmd dpkg --audit 2>&1); rc=$?
     if [ "$rc" = 0 ] && [ -z "$result" ]; then echo "PACKAGE dpkg audit: clean"
@@ -1657,14 +1716,55 @@ audit_package_health() {
     if has apt-mark; then audit_exec apt-mark showhold; fi
   elif has rpm; then
     echo "--- installed RPM panel/package versions ---"
-    audit_cmd rpm -qa 2>/dev/null | grep -Ei '^(fastpanel2|hestia|vesta|ispmanager|directadmin|plesk|psa|sw-cp-server|webmin|cloudpanel|mysql-(server|client)|mariadb-(server|client))' | head -n 60
-    if has dnf; then audit_cmd dnf -C check --dependencies 2>&1 | head -n 60
-    elif has yum; then audit_cmd yum -C check dependencies 2>&1 | head -n 60; fi
+    installed=$(audit_cmd rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n' 2>/dev/null | grep -Ei '^(fastpanel2|hestia|vesta|ispmanager|directadmin|plesk|psa|sw-cp-server|webmin|cloudpanel|mysql-(server|client)|mariadb-(server|client))' | head -n 60)
+    printf '%s\n' "$installed" | awk 'NF==3{print $1 "-" $2 "." $3}'
+    manager=
+    if has dnf; then manager=dnf
+    elif has yum; then manager=yum; fi
+    if [ -n "$manager" ]; then
+      if [ "$manager" = dnf ]; then result=$(audit_cmd dnf -C check --dependencies 2>&1); rc=$?
+      else result=$(audit_cmd yum -C check dependencies 2>&1); rc=$?; fi
+      echo "PACKAGE $manager dependency check exit=$rc"
+      printf '%s\n' "$result" | head -n 40
+      local -a rpm_names=()
+      mapfile -t rpm_names < <(printf '%s\n' "$installed" | awk '$1~/^[A-Za-z0-9][A-Za-z0-9+._-]*$/{print $1}' | sort -u | head -n 40)
+      if (("${#rpm_names[@]}")); then
+        echo "--- RPM available updates (cache only; no metadata refresh or package transaction) ---"
+        result=$(audit_cmd "$manager" -C -q check-update "${rpm_names[@]}" 2>&1); rc=$?
+        echo "PACKAGE $manager cached update check exit=$rc (100=updates available; 0=no updates reported; other=unavailable/error)"
+        if [ "$rc" = 100 ] || [ "$rc" = 0 ]; then
+          awk 'NR==FNR{if(NF==3)old[$1 "." $3]=$2;next}
+            $1 in old && NF==3 && $2~/^[[:alnum:].:+_~-]+$/ && $3~/^[@[:alnum:].:_-]+$/ {
+              print "PACKAGE CANDIDATE " $1 " installed=" old[$1] " candidate=" $2 " repo=" $3
+            }' <(printf '%s\n' "$installed") <(printf '%s\n' "$result") | head -n 40
+          echo "PACKAGE note: cached repository metadata can be missing, stale or incomplete; confirm candidates with a manual refresh before updating."
+          printf '%s\n' "$result" | grep -Ei 'error|warning|fail|skip|not available|no cache|ignoring' | head -n 15 || true
+        else printf '%s\n' "$result" | head -n 35; fi
+      fi
+    fi
   else echo "PACKAGE dependency audit unavailable for this package manager"; fi
   if has lslocks; then
     echo "--- visible package-manager locks (no lock file deletion) ---"
     audit_cmd lslocks -n -o COMMAND,PID,PATH 2>/dev/null | grep -E '/(apt|dpkg|rpm|dnf|yum)/|/var/lib/dpkg/lock|/var/lib/rpm/\.rpm.lock' | head -n 12
   fi
+}
+
+
+# Local SQL metadata only; no credentials, schema names or table contents printed.
+# Hex encoding makes the sorted digest unambiguous even for unusual SQL names.
+audit_mysql_inventory() {
+  local bin="$1" rows rc count fingerprint
+  [ -n "$bin" ] || { echo "DB INVENTORY mysql unavailable (no client)"; return 0; }
+  rows=$(audit_cmd "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names --raw -e "SELECT HEX(SCHEMA_NAME) FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys')" </dev/null 2>/dev/null); rc=$?
+  if [ "$rc" != 0 ]; then echo "DB INVENTORY mysql unavailable (local SQL metadata query exit=$rc; no password requested)"; return 0; fi
+  if printf '%s\n' "$rows" | grep -Ev '^([0-9A-Fa-f]{2})*$' | grep -q .; then
+    echo "DB INVENTORY mysql unavailable (unexpected metadata format)"; return 0
+  fi
+  rows=$(printf '%s\n' "$rows" | sed '/^$/d' | LC_ALL=C sort -u)
+  count=$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l)
+  fingerprint=unavailable
+  if has sha256sum; then fingerprint=$(printf '%s\n' "$rows" | sed '/^$/d' | sha256sum | awk '{print $1}'); fi
+  printf 'DB INVENTORY mysql visible_non_system_schemas=%s sha256=%s (names only; includes panel databases; visibility depends on SQL privileges)\n' "$count" "$fingerprint"
 }
 
 audit_fw_allow_signatures() {
@@ -1822,7 +1922,7 @@ audit_firewall_health() {
 
 main_audit() {
 audit_detect
-echo "SERVER AUDIT REPORT v3.4.0"
+echo "SERVER AUDIT REPORT v3.5.0"
 echo "History: last $AUDIT_HISTORY_DAYS days, current and previous retained boot; target: ${AUDIT_DOMAIN:-auto}; path: ${AUDIT_PATH:-auto}"
 echo "Host: $(hostname)   Date: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
 echo "===================================================="
@@ -2345,6 +2445,7 @@ if [ -n "$MYSQLADMIN_BIN" ]; then
   svc_active mariadb 2>/dev/null && echo "status: active (mariadb)"
   svc_active mysqld 2>/dev/null && echo "status: active (mysqld)"
   audit_exec "$MYSQLADMIN_BIN" --protocol=socket --connect-timeout=3 status
+  audit_mysql_inventory "$(audit_bin /www/server/mysql/bin/mariadb /www/server/mysql/bin/mysql mariadb mysql || true)"
   echo "--- Slow / error log tail ---"
   for f in /var/log/mysql/error.log /var/log/mariadb/mariadb.log; do
     [ -f "$f" ] && { echo "[$f]"; tail -n 30 "$f"; }
@@ -2512,8 +2613,8 @@ paste_prepare() {
       if(x ~ /^app_component_error .*severity=(fatal|error)|^app_error .*severity=(fatal|error)/)return 10
       if(x ~ /^app_finding|^app_log .*captcha_signals|^app_route .*http (404|5[0-9][0-9])|^app_htaccess .*state=(missing|empty|unreadable)/)return 10
       if(x ~ /^app_route|^app_root|^app_cms|^app_htaccess|^app_summary|^app_override|^app_log|^app_binding|^app_note|^app_metadata|^app_route_config|^app_component_error|^app_error|^app_components|^app_component |^app_stack_mention|^app_log_summary/)return 8
-      if(x ~ /^firewall drift|^panel .*\[timeout\]|^panel .*\[tls failure\]|^package apt dependency check exit=[1-9]|^package dpkg audit \(exit=|^package installed (i[^i ]|[^i])|unmet dependencies|depends:.*but|number of update exceeded/)return 10
-      if(x ~ /^panel detected |^panel listener |^panel .*http [0-9][0-9][0-9]|^package dpkg audit:|^package apt dependency check|^panel dns |^package candidate |^package installed |^firewall .*port=/)return 8
+      if(x ~ /^site health:|^site inventory sha256|^db inventory |^panel (finding|protocol)|^package (dnf|yum) (dependency|cached update) check exit=([1-9][0-9]*|100)|^firewall drift|^panel .*\[timeout\]|^panel .*\[tls failure\]|^package apt dependency check exit=[1-9]|^package dpkg audit \(exit=|^package installed (i[^i ]|[^i])|unmet dependencies|depends:.*but|number of update exceeded/)return 10
+      if(x ~ /^panel detected |^panel listener |^panel .*http [0-9][0-9][0-9]|^package dpkg audit:|^package apt dependency check|^panel dns |^package candidate |^package installed |^panel protocol |^package (dnf|yum) (dependency|cached update) check|^firewall .*port=/)return 8
       if(target!="" && index(x,tolower(target)))return 7
       if(failure_group(x)!="" && failure_group(x)!="other error")return 6
       if(x ~ /oom-kill|killed process|out of memory|connection refused|upstream timed out|no matching listener|no unix socket|no local listener|server error|connect failure|tls failure|dns failure|timeout|timed out|fatal error|crash|corrupt|no space|inode usage|filesystem >=|max_children|http 5[0-9][0-9]|http 000|failed|disabled|inactive \(dead\)|status=exited|systemctl disable|systemctl stop|error:|denied/)return 5
@@ -2577,10 +2678,11 @@ paste_prepare() {
       else if(t ~ /CONNECT FAILURE|Connection refused|curl: \(7\)/)code=code "/CONNECT_FAILURE"
       else if(t ~ /TLS FAILURE/)code=code "/TLS_FAILURE"
       else if(t ~ /DNS FAILURE/)code=code "/DNS_FAILURE"
+      else if(t ~ /TRANSPORT ERROR/)code=code "/TRANSPORT_ERROR"
       if(match(t,/total=[0-9.]+s/))code=code "/" sprintf("%.3fs",substr(t,RSTART+6,RLENGTH-7)+0)
       part=key "=" code
       probes[d]=probes[d] (probes[d]!=""?",":"") part
-      if(code ~ /^(000|5[0-9][0-9]|NO_LISTENER|ORIGIN_UNKNOWN)|FAILURE|TIMEOUT/)hostbad[d]=1
+      if(code ~ /^(000|5[0-9][0-9]|NO_LISTENER|ORIGIN_UNKNOWN)|FAILURE|TIMEOUT|TRANSPORT_ERROR/)hostbad[d]=1
       return 1
     }
     function flush_http(  i,d) {
@@ -2647,7 +2749,12 @@ paste_prepare() {
       }
       if(title[section] ~ /WEB STACK/){
         if(t ~ /^(FRONT|BACKEND|PUBLIC) https?:\/\//){if(add_http(t))next}
-        if(t ~ /^SITE SUMMARY:/){add(t,10);next}
+        if(t ~ /^SITE SUMMARY:|^SITE HEALTH:|^SITE INVENTORY SHA256 /){add(t,10);next}
+        if(t ~ /^SITE RESULT /){
+          if(t ~ /=[45][0-9][0-9]|=000|=NO_LISTENER|=ORIGIN_UNKNOWN|=NOT_CHECKED|FAILURE|TIMEOUT|TRANSPORT_ERROR/)add(t,10)
+          else add(t,8)
+          next
+        }
         if(t ~ /^SITE [^ ]+ => NOT CHECKED/){add(t,8);next}
         if(t ~ /=> (NO MATCHING LISTENER|NO UNIX SOCKET|UNIX LISTENER PRESENT|LISTENER PRESENT|SOCKET EXISTS)/){add(t,8);next}
         if(t ~ /^LISTEN[[:space:]]/){add(t,7);next}
@@ -2707,9 +2814,15 @@ paste_prepare() {
         # Prefer compact structured evidence before noisy excerpts. A
         # service state, HTTP result, traffic summary and OOM count keep
         # their attribution even if full logs exceed the cap.
+        # Reserve the short comparison summary before numerous error rows.
+        for(i=1;i<=n[s];i++){
+          if(line[s,i] !~ /^(SITE INVENTORY SHA256 |SITE SUMMARY:|SITE HEALTH:|DB INVENTORY )/)continue
+          bytes=length(line[s,i])+1
+          if(used+bytes<=quota){keep[s,i]=1;used+=bytes;selected++}
+        }
         for(p=10;p>=8;p--){
           for(i=1;i<=n[s];i++){
-            if(rank[s,i]!=p)continue
+            if(rank[s,i]!=p || keep[s,i])continue
             bytes=length(line[s,i])+1
             if(used+bytes<=quota){keep[s,i]=1;used+=bytes;selected++}
           }
