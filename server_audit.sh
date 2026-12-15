@@ -1599,15 +1599,16 @@ audit_runtime_pressure() {
   ps -eo pid,user,comm,pcpu,pmem --sort=-pcpu 2>/dev/null | head -n 12
   bin=$(audit_bin /www/server/mysql/bin/mariadb /www/server/mysql/bin/mysql mariadb mysql || true)
   if [ -n "$bin" ]; then
-    # SQL identifiers are not emitted if unusual; no INFO column, no SQL bodies,
-    # no passwords in command arguments, socket only, no configuration changes.
-    sql="SELECT CASE WHEN DB IS NULL THEN '(none)' WHEN DB REGEXP '^[A-Za-z0-9_.-]+
-# Registered default ports are hints, not proof of panel ownership. Explicit
-# ports and known on-disk config values are preferred; never eval/source configs.
-audit_panel_port_ok() {
-  [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+    sql="SELECT CASE WHEN DB IS NULL THEN '(none)' WHEN DB REGEXP '^[A-Za-z0-9_.-]+$' THEN DB ELSE '(other)' END AS db, COMMAND, COALESCE(STATE,'') AS state, COUNT(*) AS total FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() GROUP BY db,COMMAND,state ORDER BY total DESC LIMIT 20"
+    snapshot=$(audit_cmd "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "$sql" 2>/dev/null); rc=$?
+    if [ "$rc" -eq 0 ]; then
+      if [ -n "$snapshot" ]; then
+        printf '%s\n' "$snapshot" | awk -F '\t' 'NF==4 && $4~/^[0-9]+$/ {printf "DB_ACTIVITY db=%s command=%s state=%s count=%d\n",$1,$2,$3,$4}'
+      else echo "DB_ACTIVITY no other sessions visible"; fi
+      echo "DB_ACTIVITY snapshot only; visibility depends on SQL privileges; top 20 groups."
+    else echo "DB_ACTIVITY unavailable (local socket/auth/SQL failure; no retry)"; fi
+  fi
 }
-
 # ---------- Control-plane diagnostics: local panel access, package state, firewall drift ----------
 # Registered default ports are hints, not proof of panel ownership. Explicit
 # ports and known on-disk config values are preferred; never eval/source configs.
