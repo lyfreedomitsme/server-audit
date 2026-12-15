@@ -27,7 +27,16 @@
 # всякий случай", а не гарантия — перед тем как отправлять отчёт куда-то за
 # пределы своей команды, всё равно пробегитесь по нему глазами.
 
-set -uo pipefail
+# Bash 4.2/4.3 can treat an initialized empty array as unset under nounset.
+# Feature-test rather than disable strict checking on modern Bash.
+set -o pipefail
+if (set -u; audit_empty_array=(); : "${audit_empty_array[@]}") 2>/dev/null; then
+  set -u
+  AUDIT_BASH_MODE=nounset
+else
+  set +u
+  AUDIT_BASH_MODE=legacy-empty-array-compat
+fi
 # Без -e: часть проверок ожидаемо возвращает ненулевой код (нет пакета,
 # сервис не запущен и т.д.), и это не должно останавливать сбор остальной
 # диагностики.
@@ -368,7 +377,7 @@ AUDIT_PANEL_TIMEOUT=$(audit_number "${AUDIT_PANEL_TIMEOUT:-10}" 10 30)
 AUDIT_PANEL_BUDGET=$(audit_number "${AUDIT_PANEL_BUDGET:-120}" 120 300)
 AUDIT_MAX_FILES=$(audit_number "${AUDIT_MAX_FILES:-20}" 20 100)
 AUDIT_BOT_FILES=$(audit_number "${AUDIT_BOT_FILES:-12}" 12 60)
-AUDIT_BOT_LINES=$(audit_number "${AUDIT_BOT_LINES:-2500}" 2500 10000)
+AUDIT_BOT_LINES=$(audit_number "${AUDIT_BOT_LINES:-10000}" 10000 10000)
 AUDIT_REPORT_LINES=$(audit_number "${AUDIT_REPORT_LINES:-8000}" 8000 20000)
 AUDIT_DOMAIN="${AUDIT_DOMAIN:-}"
 audit_domain_ok() {
@@ -1428,15 +1437,41 @@ audit_bot_traffic() {
   declare -A seen=()
   echo "At most $AUDIT_BOT_FILES files, last $AUDIT_BOT_LINES lines each; not a full traffic census."
   echo "IP may be a reverse proxy/CDN; UA may be spoofed; traffic from one IP/UA is not proof of an attack."
-  for f in "${candidates[@]}"; do
+  echo "Logs prioritized by explicit target and modification time; proxy/backend logs may overlap. Do not sum across layers."
+  # Sort bounded candidates by target and freshness. A busy vhost must not be
+  # hidden by earlier alphabetical entries or rotated files.
+  local priority mtime identity
+  local -A seen_inode=()
+  while IFS=$'\t' read -r priority mtime f; do
+    [ -n "$f" ] || continue
     [ -r "$f" ] && [ -f "$f" ] || continue
     case "${f##*/}" in *error*|*err*|*sslcache*|*bytes*|*.gz|*.zip|*.1|*.bak|*.old) continue ;; esac
     [ -z "${seen[$f]+x}" ] || continue; seen["$f"]=1
+    identity=$(stat -Lc '%d:%i' "$f" 2>/dev/null || true)
+    if [ -n "$identity" ]; then
+      [ -z "${seen_inode[$identity]+x}" ] || continue
+      seen_inode["$identity"]=1
+    fi
     if (( count >= AUDIT_BOT_FILES )); then echo "[!] access-log file cap reached; set AUDIT_DOMAIN or raise AUDIT_BOT_FILES"; break; fi
     ((count+=1))
     echo "--- $f ---"
+    echo "LOG_META $(stat -Lc 'mtime=%y bytes=%s' "$f" 2>/dev/null || true)"
     audit_cmd tail -n "$AUDIT_BOT_LINES" "$f" | audit_access_sample
-  done
+    local sample_rc=$?
+    [ "$sample_rc" -eq 0 ] || echo "[!] access-log sample incomplete (exit=$sample_rc)"
+  done < <(
+    for f in "${candidates[@]}"; do
+      [ -f "$f" ] && [ -r "$f" ] || continue
+      case "${f##*/}" in *error*|*err*|*sslcache*|*bytes*|*.gz|*.zip|*.1|*.bak|*.old) continue ;; esac
+      case "$f" in *$'\t'*|*$'\n'*) continue ;; esac
+      priority=0
+      if [ -n "$d" ]; then
+        case "$f" in */"$d".log|*/"$d".access.log|*/"$d"|*/"$d"-ssl_log|*/"$d"/logs/*) priority=1 ;; esac
+      fi
+      mtime=$(stat -Lc %Y "$f" 2>/dev/null || echo 0)
+      printf '%s\t%s\t%s\n' "$priority" "$mtime" "$f"
+    done | sort -t $'\t' -k1,1nr -k2,2nr -k3,3
+  )
   [ "$count" -gt 0 ] || echo "No readable known access logs; custom log formats/paths or disabled logging may require manual checks."
 }
 audit_access_sample() {
@@ -1444,6 +1479,26 @@ audit_access_sample() {
   # Do not emit request query, referrer, cookies or bodies. Classifications are
   # heuristics; public search engines and legitimate APIs can match them.
   awk -F '"' '
+    # Only emit controlled browser-family/version and known route names.
+    # Never print arbitrary User-Agent strings, query parameters, or URLs.
+    function profile(u,  b,os,v) {
+      if(u~/windows nt/)os="Windows"
+      else if(u~/android/)os="Android"
+      else if(u~/iphone|ipad/)os="iOS"
+      else if(u~/macintosh|mac os x/)os="macOS"
+      else if(u~/linux/)os="Linux"
+      else os="Other"
+      if(match(u,/(edg|edga|edgios)\/[0-9.]+/))b="Edge"
+      else if(match(u,/yabrowser\/[0-9.]+/))b="YaBrowser"
+      else if(match(u,/(opr|opera)\/[0-9.]+/))b="Opera"
+      else if(match(u,/(chrome|crios)\/[0-9.]+/))b="Chrome"
+      else if(match(u,/(firefox|fxios)\/[0-9.]+/))b="Firefox"
+      else if(u~/safari/ && match(u,/version\/[0-9.]+/))b="Safari"
+      else return ""
+      v=substr(u,RSTART,RLENGTH);sub(/^.*\//,"",v)
+      if(length(v)>24 || v !~ /^[0-9]+([.][0-9]+)*$/)return ""
+      return b "/" v " os=" os
+    }
     {
       split($1,pre,/ +/); ip=pre[1]
       split($2,r,/ +/); method=r[1]; path=r[2]; sub(/\?.*/,"",path)
@@ -1457,11 +1512,28 @@ audit_access_sample() {
       else if(ua ~ /curl|wget|python-requests|go-http-client|httpx|libwww|zgrab|nmap|masscan/)label="automation/scanner UA"
       else if(ua==""||ua=="-")label="empty UA"
       uas[label]++
+      methods[method]++
+      if(label=="search crawler (unverified)"){
+        if(ua~/googlebot/)search["Googlebot"]++
+        else if(ua~/yandexbot/)search["YandexBot"]++
+        else search["other"]++
+      }
+      dyn=(path ~ /[.]php(\/|$)/ || path ~ /(^|\/)wp-json(\/|$)/ || r[2] ~ /[?&]rest_route=/)
+      if(dyn)dynamic++
+      if(label=="browser/other" && (p=profile(ua))!=""){
+        profiles[p]++
+        key=p SUBSEP ip
+        if(!(key in profile_ip)){profile_ip[key]=1;profile_unique[p]++}
+        if(dyn)profile_dyn[p]++
+      }
       if(path ~ /(^|\/)xmlrpc\.php$/)ep["xmlrpc.php"]++
       else if(path ~ /(^|\/)wp-login\.php$/)ep["wp-login.php"]++
       else if(path ~ /(^|\/)wp-json(\/|$)/ || r[2] ~ /[?&]rest_route=/)ep["WordPress REST API"]++
       else if(path ~ /(^|\/)wp-admin(\/|$)/)ep["wp-admin"]++
       else if(path ~ /(^|\/)(\.env|\.git|phpmyadmin|wp-config\.php|\.aws)(\/|$)/)ep["sensitive-path probes"]++
+      else if(path ~ /(^|\/)(viewforum|viewtopic|memberlist|search|posting|ucp|faq|feed)[.]php$/){
+        route=path;sub(/^.*\//,"",route);ep["forum/" route]++
+      }
       if(code+0>=500 || code=="499")problem[ip]++
     }
     END{
@@ -1470,6 +1542,24 @@ audit_access_sample() {
       for(k in status)printf "STATUS %s %d\n",k,status[k]
       for(k in uas)printf "UA_CLASS %d %s\n",uas[k],k
       for(k in ep)printf "ENDPOINT %d %s\n",ep[k],k
+      for(k in methods)printf "METHOD %s %d\n",k,methods[k]
+      for(k in search)printf "SEARCH_UA %s %d (unverified)\n",k,search[k]
+      for(k in ips)unique++
+      printf "TRAFFIC_SUMMARY unique_ips=%d dynamic_hint=%d/%d (PHP/REST paths only)\n",unique,dynamic,n
+      suspicious=0;groups=0
+      for(k in profiles){
+        if(profiles[k]>=20 && profile_unique[k]>=20 && profile_unique[k]*2>=profiles[k] && profile_dyn[k]*2>=profiles[k]){
+          suspicious+=profiles[k];groups++
+        }
+      }
+      printf "DISTRIBUTED_BROWSER_SIGNAL groups=%d requests=%d/%d share=%.1f%% (heuristic; not proof or a blocklist)\n",groups,suspicious,n,100*suspicious/n
+      for(j=1;j<=6;j++){
+        best="";v=-1
+        for(k in profiles)if(profiles[k]>v || (profiles[k]==v && k<best)){best=k;v=profiles[k]}
+        if(best=="")break
+        printf "BROWSER_PROFILE %d unique_ips=%d dynamic=%d %s\n",profiles[best],profile_unique[best],profile_dyn[best]+0,best
+        delete profiles[best]
+      }
       for(k in ips)printf "IP %d %s (499/5xx=%d)\n",ips[k],k,problem[k]+0
       for(k in minutes)printf "MINUTE %d %s\n",minutes[k],k
     }' | awk '
@@ -1482,6 +1572,44 @@ audit_access_sample() {
       }'
 }
 
+# ---------- Current pressure (bounded; no SQL text or config secrets) ----------
+audit_runtime_pressure() {
+  sep "INCIDENT — LIVE LOAD / DATABASE CONTENTION"
+  local cores load snapshot rc bin sql
+  cores=$(nproc 2>/dev/null || echo unknown)
+  load=$(cat /proc/loadavg 2>/dev/null || true)
+  printf 'LOAD_SNAPSHOT vcpu=%s loadavg=%s\n' "$cores" "$load"
+  if has vmstat; then
+    snapshot=$(audit_cmd vmstat 1 5 2>&1); rc=$?
+    printf '%s\n' "$snapshot"
+    if [ "$rc" -eq 0 ]; then
+      printf '%s\n' "$snapshot" | awk '
+        /^[[:space:]]*[0-9]/ {
+          if(++rows==1)next
+          if(NF<17)next
+          n++; busy+=$13+$14; idle+=$15; wait+=$16; steal+=$17
+          runq+=$1; blocked+=$2
+        }
+        END{if(n)printf "LIVE_CPU samples=%d busy_avg=%.1f%% idle_avg=%.1f%% iowait_avg=%.1f%% steal_avg=%.1f%% runq_avg=%.1f blocked_avg=%.1f (first cumulative row excluded)\n",n,busy/n,idle/n,wait/n,steal/n,runq/n,blocked/n
+          else print "LIVE_CPU unavailable (unexpected vmstat format)"}'
+    else echo "[!] vmstat unavailable (exit=$rc)"; fi
+  else echo "LIVE_CPU unavailable (vmstat missing)"; fi
+  if has free; then audit_cmd free -m; fi
+  if has ss; then audit_cmd ss -s; fi
+  echo "--- process snapshot (CPU is lifetime average, not instantaneous) ---"
+  ps -eo pid,user,comm,pcpu,pmem --sort=-pcpu 2>/dev/null | head -n 12
+  bin=$(audit_bin /www/server/mysql/bin/mariadb /www/server/mysql/bin/mysql mariadb mysql || true)
+  if [ -n "$bin" ]; then
+    sql="SELECT CASE WHEN DB IS NULL THEN '(none)' WHEN DB REGEXP '^[A-Za-z0-9_.-]+$' THEN DB ELSE '(other)' END AS db, COMMAND, COALESCE(STATE,'') AS state, COUNT(*) AS total FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() GROUP BY db,COMMAND,state ORDER BY total DESC LIMIT 20"
+    snapshot=$(audit_cmd "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "$sql" 2>/dev/null); rc=$?
+    if [ "$rc" -eq 0 ]; then
+      if [ -n "$snapshot" ]; then
+        printf '%s\n' "$snapshot" | awk -F '\t' 'NF==4 && $4~/^[0-9]+$/ {printf "DB_ACTIVITY db=%s command=%s state=%s count=%d\n",$1,$2,$3,$4}'
+      else echo "DB_ACTIVITY no other sessions visible"; fi
+      echo "DB_ACTIVITY snapshot only; visibility depends on SQL privileges; top 20 groups."
+    else echo "DB_ACTIVITY unavailable (local socket/auth/SQL failure; no retry)"; fi
+  fi
+}
 # ---------- Control-plane diagnostics: local panel access, package state, firewall drift ----------
 # Registered default ports are hints, not proof of panel ownership. Explicit
 # ports and known on-disk config values are preferred; never eval/source configs.
@@ -1922,7 +2050,8 @@ audit_firewall_health() {
 
 main_audit() {
 audit_detect
-echo "SERVER AUDIT REPORT v3.5.0"
+echo "SERVER AUDIT REPORT v3.6.0"
+echo "Bash: $BASH_VERSION (mode=$AUDIT_BASH_MODE)"
 echo "History: last $AUDIT_HISTORY_DAYS days, current and previous retained boot; target: ${AUDIT_DOMAIN:-auto}; path: ${AUDIT_PATH:-auto}"
 echo "Host: $(hostname)   Date: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
 echo "===================================================="
@@ -1966,14 +2095,15 @@ yn "firewalld"   "$(has firewall-cmd && echo 1 || echo 0)"
 echo "Подробности по каждому пункту — в соответствующих разделах ниже."
 
 # High-priority incident evidence first: it must survive report truncation.
+audit_runtime_pressure
 audit_boot_history
 audit_service_inventory
 audit_package_health
 audit_firewall_health
+audit_bot_traffic
 audit_panel_health
 audit_web
 audit_logs
-audit_bot_traffic
 audit_tuning
 audit_history_evidence
 audit_disk_pressure
@@ -2546,7 +2676,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-main_audit > "$RAW" 2>&1
+( main_audit ) > "$RAW" 2>&1
 MAIN_RC=$?
 if [ "$MAIN_RC" -ne 0 ]; then
   echo "[!] Collection returned exit=$MAIN_RC; report may be incomplete." >> "$RAW"
@@ -2760,12 +2890,13 @@ paste_prepare() {
         if(t ~ /^LISTEN[[:space:]]/){add(t,7);next}
       }
       if(title[section] ~ /TRAFFIC \/ BOTS/){
-        if(t ~ /^At most .*not a full traffic census|^IP may be a reverse proxy/){add(t,8);next}
+        if(t ~ /^At most .*not a full traffic census|^IP may be a reverse proxy|^Logs prioritized/){add(t,8);next}
         if(t ~ /^--- \/.* ---$/){
           flush_traffic();logname=t;sub(/^--- /,"",logname);sub(/ ---$/,"",logname);next
         }
         if(logname!=""){
           if(t ~ /^parsed=/){sample=t;next}
+          if(t ~ /^(DISTRIBUTED_BROWSER_SIGNAL|TRAFFIC_SUMMARY|BROWSER_PROFILE|SEARCH_UA|METHOD|LOG_META) /){add("TRAFFIC_DETAIL " logname " " t,(t ~ /^DISTRIBUTED_BROWSER_SIGNAL /?10:7));next}
           if(t ~ /^STATUS [0-9]/){http=http (http!=""?",":"") $2 ":" $3;next}
           if(t ~ /^ENDPOINT /){v=t;sub(/^ENDPOINT /,"",v);endpoints=endpoints (endpoints!=""?";":"") v;next}
           if(t ~ /^UA_CLASS /){
@@ -2783,6 +2914,7 @@ paste_prepare() {
           if(t ~ /^--- /)flush_traffic()
         }
       }
+      if(t ~ /^(LIVE_CPU|LOAD_SNAPSHOT|DB_ACTIVITY) /){add(t,10);next}
       if(title[section] ~ /WEB \/ PHP \/ DB ERROR/){
         if(t ~ /^--- \/.* ---$/){error_source=t;sub(/^--- /,"",error_source);sub(/ ---$/,"",error_source);add(t,4);next}
         if(t ~ /^--- /)error_source=""
