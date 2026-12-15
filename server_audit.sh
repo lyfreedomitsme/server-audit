@@ -1442,7 +1442,8 @@ audit_bot_traffic() {
   # hidden by earlier alphabetical entries or rotated files.
   local priority mtime identity
   local -A seen_inode=()
-  while IFS=
+  while IFS=$'\t' read -r priority mtime f; do
+    [ -n "$f" ] || continue
     [ -r "$f" ] && [ -f "$f" ] || continue
     case "${f##*/}" in *error*|*err*|*sslcache*|*bytes*|*.gz|*.zip|*.1|*.bak|*.old) continue ;; esac
     [ -z "${seen[$f]+x}" ] || continue; seen["$f"]=1
