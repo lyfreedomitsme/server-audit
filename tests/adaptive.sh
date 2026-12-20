@@ -27,6 +27,43 @@ CGROUP_SAMPLE time=14.00 quota=max period=100000 usage_usec=4900000 throttled=50
 FIXTURE
 )
 contains "$cg" 'cpu_quota_pct=unknown mem_working_pct=unknown pids_pct=unknown'
+# Real controller-file format, synthetic mount namespace, both v1 and v2.
+mkdir -p "$tmp/cpu/lab" "$tmp/mem/lab" "$tmp/pids/lab"
+cat > "$tmp/cgroups" <<'FIXTURE'
+3:cpu,cpuacct:/tenant/lab
+4:memory:/tenant/lab
+5:pids:/tenant/lab
+FIXTURE
+printf '31 20 0:27 /tenant %s rw - cgroup cgroup rw,cpu,cpuacct\n32 20 0:28 /tenant %s rw - cgroup cgroup rw,memory\n33 20 0:29 /tenant %s rw - cgroup cgroup rw,pids\n' "$tmp/cpu" "$tmp/mem" "$tmp/pids" > "$tmp/mounts"
+[ "$(audit_cgroup_path cpu "$tmp/cgroups" "$tmp/mounts")" = "$tmp/cpu/lab" ] || fail 'v1 non-root mount path'
+printf '100000\n' > "$tmp/cpu/lab/cpu.cfs_quota_us"
+printf '100000\n' > "$tmp/cpu/lab/cpu.cfs_period_us"
+printf '1000000000\n' > "$tmp/cpu/lab/cpuacct.usage"
+printf 'nr_throttled 4\n' > "$tmp/cpu/lab/cpu.stat"
+printf '230686720\n' > "$tmp/mem/lab/memory.usage_in_bytes"
+printf '268435456\n' > "$tmp/mem/lab/memory.limit_in_bytes"
+printf 'total_inactive_file 20971520\n' > "$tmp/mem/lab/memory.stat"
+printf 'oom_kill 1\n' > "$tmp/mem/lab/memory.oom_control"
+printf '4\n' > "$tmp/mem/lab/memory.failcnt"
+printf '108\n' > "$tmp/pids/lab/pids.current"
+printf '128\n' > "$tmp/pids/lab/pids.max"
+cg=$(audit_cgroup_snapshot "$tmp/cgroups" "$tmp/mounts")
+contains "$cg" 'quota=100000 period=100000 usage_usec=1000000'
+contains "$cg" 'version=1 oom=- oom_kill=1 memory_limit_events=4'
+contains "$cg" 'pids_current=108 pids_max=128'
+printf '9223372036854771712\n' > "$tmp/mem/lab/memory.limit_in_bytes"
+cg=$(audit_cgroup_snapshot "$tmp/cgroups" "$tmp/mounts")
+contains "$cg" 'memory_max=max'
+mkdir -p "$tmp/unified"
+printf '0::/\n' > "$tmp/cgroups"
+printf '40 20 0:30 /tenant/lab %s rw - cgroup2 cgroup rw\n' "$tmp/unified" > "$tmp/mounts"
+[ "$(audit_cgroup_path v2 "$tmp/cgroups" "$tmp/mounts")" = "$tmp/unified" ] || fail 'v2 namespace root'
+cg=$(audit_cgroup_summary <<'FIXTURE'
+CGROUP_SAMPLE time=10 quota=100000 period=100000 usage_usec=1000000 throttled=10 memory_current=230686720 memory_max=268435456 inactive_file=20971520 pids_current=10 pids_max=128 version=2 oom=0 oom_kill=0 memory_limit_events=0
+CGROUP_SAMPLE time=14 quota=100000 period=100000 usage_usec=4900000 throttled=50 memory_current=230686720 memory_max=268435456 inactive_file=20971520 pids_current=108 pids_max=128 version=2 oom=2 oom_kill=1 memory_limit_events=3
+FIXTURE
+)
+contains "$cg" 'oom_kill_total=1 oom_kill_delta=1'
 AUDIT_MODE=auto
 AUDIT_FOCUS=
 printf '%s\n' '## INCIDENT — LIVE LOAD / DATABASE CONTENTION' 'LIVE_CGROUP cpu_quota_pct=97.5 mem_working_pct=78.1 pids_pct=84.4 throttle_events_delta=40' > "$tmp/cgroup"
@@ -190,3 +227,19 @@ out=$(audit_adaptive "$tmp/plan")
 contains "$out" 'quick mode: adaptive phase not executed'
 absent "$out" 'ADAPT_MODULE module=web status=START'
 echo "PASS: adaptive incident detection, contradictions, evidence framing, follow-up queue and module cap"
+
+AUDIT_MODE=auto
+AUDIT_FOCUS=
+printf '%s\n' '## INCIDENT — WEB STACK / VHOST ROUTING / UPSTREAM HEALTH' 'SITE RESULT http-only.test http=200 https=NO_LISTENER' > "$tmp/http-only"
+[ -z "$(audit_incident_plan "$tmp/http-only")" ] || fail 'HTTP-only should not be diagnosed as outage'
+absent "$(audit_incident_summary "$tmp/http-only" 0)" 'id=web_health'
+printf '%s\n' '## INCIDENT — LIVE LOAD / DATABASE CONTENTION' 'DB_ACTIVITY db=lockdemo command=Sleep state= count=1' 'DB_LOCK_CURRENT 0' > "$tmp/db-healthy"
+[ -z "$(audit_incident_plan "$tmp/db-healthy")" ] || fail 'database name or sleeping connection treated as lock'
+printf '%s\n' '## INCIDENT — LIVE LOAD / DATABASE CONTENTION' 'DB_LOCK_CURRENT 1' > "$tmp/db-lock"
+contains "$(audit_incident_plan "$tmp/db-lock")" $'database\t'
+contains "$(audit_incident_summary "$tmp/db-lock" 0)" 'id=database_waits'
+printf '%s\n' '## INCIDENT — LIVE LOAD / DATABASE CONTENTION' 'LIVE_CGROUP cpu_quota_pct=2 mem_working_pct=10 pids_pct=4 oom_kill_total=1 oom_kill_delta=0' > "$tmp/oom"
+contains "$(audit_incident_summary "$tmp/oom" 0)" 'id=cgroup_oom severity=WARNING confidence=historical'
+sed 's/oom_kill_delta=0/oom_kill_delta=1/' "$tmp/oom" > "$tmp/oom-now"
+contains "$(audit_incident_summary "$tmp/oom-now" 0)" 'id=cgroup_oom severity=CRITICAL confidence=observed'
+echo "PASS: v1 controller fixtures, OOM semantics, HTTP-only and DB false-positive guards"
