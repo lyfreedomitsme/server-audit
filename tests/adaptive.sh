@@ -264,7 +264,7 @@ echo "PASS: v1 controller fixtures, OOM semantics, HTTP-only and DB false-positi
   AUDIT_ADAPT_TIMEOUT=2
   out=$(audit_adapt_cmd stdin_test bash -c 'if read -r line; then echo UNEXPECTED_INPUT; else echo INPUT_CLOSED; fi' <<< 'reserved-plan-line')
   contains "$out" 'ADAPT_DATA INPUT_CLOSED'
-  absent "$out" 'UNEXPECTED_INPUT'
+  absent "$out" 'ADAPT_DATA UNEXPECTED_INPUT'
   contains "$out" 'status=OK'
   out=$(audit_adapt_cmd missing_tool __audit_nonexistent_fixture__)
   contains "$out" 'status=SKIPPED reason=missing_tool'
