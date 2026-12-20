@@ -449,6 +449,15 @@ audit_detect() {
   APACHE_BIN=$(audit_bin /www/server/apache/bin/apachectl /usr/local/apache/bin/apachectl /usr/sbin/apachectl apache2ctl apachectl || true)
   OLS_BIN=$(audit_bin /usr/local/lsws/bin/openlitespeed /usr/local/lsws/bin/lshttpd openlitespeed lshttpd || true)
   MYSQLADMIN_BIN=$(audit_bin /www/server/mysql/bin/mysqladmin /www/server/mysql/bin/mariadb-admin mariadb-admin mysqladmin || true)
+  AUDIT_CURL_MODE=unavailable
+  if has curl; then
+    AUDIT_CURL_MODE=direct-only
+    if audit_cmd curl -q --connect-to 'example.invalid:80:127.0.0.1:80' --version >/dev/null 2>&1; then
+      AUDIT_CURL_MODE=connect-to
+    elif audit_cmd curl -q --resolve 'example.invalid:80:127.0.0.1' --version >/dev/null 2>&1; then
+      AUDIT_CURL_MODE=resolve
+    fi
+  fi
 }
 audit_systemd() {
   has systemctl && [ -d /run/systemd/system ]
@@ -586,6 +595,53 @@ audit_history_evidence() {
     done | tail -n 30
   fi
 }
+audit_ipc_pressure() {
+  sep "INCIDENT — IPC / KERNEL RESOURCE LIMITS"
+  echo "Current IPC namespace only; counts are snapshots. No IPC objects or kernel settings are modified."
+  local semmsl semmns semopm semmni
+  if [ -r /proc/sys/kernel/sem ] && [ -r /proc/sysvipc/sem ] &&
+      read -r semmsl semmns semopm semmni < /proc/sys/kernel/sem &&
+      [[ "$semmni" =~ ^[1-9][0-9]*$ && "$semmns" =~ ^[1-9][0-9]*$ ]]; then
+    # Use procfs rather than locale/version-dependent ipcs table layout.
+    audit_cmd awk -v maxa="$semmni" -v maxs="$semmns" -v per="$semmsl" -v ops="$semopm" '
+      NR==1 {for(i=1;i<=NF;i++){if($i=="nsems")ns=i;if($i=="uid")u=i;if($i=="otime")ot=i}next}
+      ns && u && $ns ~ /^[0-9]+$/ {arrays++;total+=$ns;owners[$u]++;if(ot && $ot==0)unused[$u]++}
+      END {
+        if(!ns||!u){print "IPC_SEM unavailable (unrecognized procfs format)";exit}
+        ap=100*arrays/maxa;sp=100*total/maxs
+        printf "IPC_SEM arrays=%d/%d (%.1f%%) semaphores=%d/%d (%.1f%%) max_per_array=%s max_ops=%s\n",arrays,maxa,ap,total,maxs,sp,per,ops
+        if(ap>=90||sp>=90)print "IPC_FINDING CRITICAL semaphore capacity >=90%; allocation may fail with ENOSPC even when disk has free space"
+        else if(ap>=75||sp>=75)print "IPC_FINDING WARNING semaphore capacity >=75%"
+        for(i=1;i<=12;i++){
+          best="";n=-1;for(k in owners)if(owners[k]>n){best=k;n=owners[k]}
+          if(best=="")break
+          printf "IPC_SEM_OWNER uid=%s arrays=%d never_operated=%d (not proof of stale resources)\n",best,n,unused[best]+0
+          delete owners[best]
+        }
+      }' /proc/sysvipc/sem
+    if has ipcs; then
+      audit_cmd ipcs -s 2>/dev/null | awk '$1~/^0x[0-9a-fA-F]+$/&&$2~/^[0-9]+$/{n[$3]++} END{for(k in n)printf "%d %s\n",n[k],k}' | sort -nr | head -n 12 | awk '{print "IPC_OWNER_NAME arrays=" $1 " owner=" $2}'
+    fi
+  else echo "IPC_SEM unavailable (procfs access or limits unavailable)"; fi
+  local used unused limit
+  if [ -r /proc/sys/fs/file-nr ] && read -r used unused limit < /proc/sys/fs/file-nr; then
+    printf '%s %s %s\n' "$used" "$unused" "$limit" | awk '$3>0{p=100*($1-$2)/$3;printf "KERNEL_LIMIT file_handles=%d/%s (%.1f%%)\n",$1-$2,$3,p;if(p>=90)print "KERNEL_FINDING file handle usage >=90%"}'
+  fi
+  if [ -r /proc/sys/net/netfilter/nf_conntrack_count ] && [ -r /proc/sys/net/netfilter/nf_conntrack_max ]; then
+    read -r used < /proc/sys/net/netfilter/nf_conntrack_count
+    read -r limit < /proc/sys/net/netfilter/nf_conntrack_max
+    printf '%s %s\n' "$used" "$limit" | awk '$2>0{p=100*$1/$2;printf "KERNEL_LIMIT conntrack=%d/%d (%.1f%%)\n",$1,$2,p;if(p>=90)print "KERNEL_FINDING conntrack usage >=90%; check packet drops and kernel logs"}'
+  fi
+  echo "--- Runtime filesystems (blocks and inodes) ---"
+  audit_exec df -P /run /tmp /dev/shm
+  audit_exec df -Pi /run /tmp /dev/shm
+  echo "--- Apache mutex/IPC errors (bounded recent service logs; may be historical) ---"
+  local f
+  for f in /var/log/httpd/error_log /var/log/apache2/error.log /usr/local/apache/logs/error_log /www/server/apache/logs/error_log; do
+    [ -r "$f" ] && [ -f "$f" ] || continue
+    audit_cmd tail -n 300 "$f" | awk -v f="$f" '/AH00023|AH01760|[Nn]o space left on device/ {n++;if(/mutex|semaphore|AH01760|opaque_lock/)m++} END{if(n)printf "IPC_LOG source=%s enospc_or_lock_errors=%d mutex_signals=%d (last 300 lines)\n",f,n,m}'
+  done
+}
 audit_disk_pressure() {
   sep "INCIDENT — STORAGE / MEMORY PRESSURE"
   df -P 2>&1 | awk 'NR==1 {print;next} $5+0>=90 {print "[!] filesystem >=90%:",$0}'
@@ -631,10 +687,12 @@ audit_upstream() {
       elif [ -e "$path" ]; then echo "$target => PATH EXISTS BUT IS NOT A SOCKET"
       else echo "$target => NO UNIX SOCKET/LISTENER"; fi ;;
     *)
-      if [[ "$target" =~ ^(https?://)?(127\.[0-9]+\.[0-9]+\.[0-9]+|localhost|\[::1\]):([0-9]{1,5})(/.*)?$ ]]; then
+      if [[ "$target" =~ ^(https?://)?([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|localhost|\[[0-9a-fA-F:]+\]):([0-9]{1,5})(/.*)?$ ]]; then
         host="${BASH_REMATCH[2]}"; port="${BASH_REMATCH[3]}"
         [ "$host" = localhost ] && host=127.0.0.1
-        echo "$target => $(audit_local_port_status "$host" "$port")"
+        if audit_local_address "$host"; then
+          echo "$target => $(audit_local_port_status "$host" "$port")"
+        else echo "$target => non-local or unconfirmed address; not assumed broken"; fi
       else echo "$target => dynamic/named/remote upstream; not assumed broken"; fi ;;
   esac
 }
@@ -658,9 +716,35 @@ audit_http_classify() {
     esac
   fi
 }
+# Populate the calling function's local args array and url_authority.
+# No DNS fallback for local probes: either pin the destination or skip.
+audit_curl_pin() {
+  local host="$1" original="$2" ip="$3" port="$4"
+  if [ "$host" = "$ip" ] && [ "$original" = "$port" ] &&
+      [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ || "$ip" =~ ^\[[0-9a-fA-F:]+\]$ ]]; then
+    return 0
+  fi
+  if [ "${AUDIT_CURL_MODE:-unavailable}" = connect-to ]; then
+    args+=(--connect-to "$host:$original:$ip:$port")
+    return 0
+  fi
+  # curl 7.29 (CentOS 7) supports IPv4 --resolve but not --connect-to.
+  # A non-default backend port requires an explicit URL port and original Host.
+  # Keep the hostname in the URL for TLS SNI; never replace it with an IP.
+  if [ "${AUDIT_CURL_MODE:-unavailable}" = resolve ] &&
+      audit_domain_ok "$host" && [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+    args+=(--resolve "$host:$port:$ip")
+    if [ "$original" != "$port" ]; then
+      url_authority="$host:$port"
+      args+=(-H "Host: $host")
+    fi
+    return 0
+  fi
+  return 1
+}
 audit_http() {
   local label="$1" scheme="$2" domain="$3" ip="$4" port="$5"
-  local original=80 result rc code
+  local original=80 result rc code url_authority="$domain"
   # Let the requested curl deadline finish even if the generic command budget is shorter.
   local AUDIT_TIMEOUT=$((AUDIT_HTTP_TIMEOUT+2))
   local args=(curl -q --noproxy '*' -sS --connect-timeout 3 --max-time "$AUDIT_HTTP_TIMEOUT")
@@ -670,10 +754,11 @@ audit_http() {
     printf '%s %s://%s/ => ' "$label" "$scheme" "$domain"
   else
     # Preserve Host and TLS SNI while testing the local origin.
-    args+=(-k --connect-to "$domain:$original:$ip:$port")
     printf '%s %s://%s/ via %s:%s => ' "$label" "$scheme" "$domain" "$ip" "$port"
+    args+=(-k)
+    if ! audit_curl_pin "$domain" "$original" "$ip" "$port"; then echo "NOT CHECKED (curl cannot safely pin local endpoint)"; return 0; fi
   fi
-  result=$(audit_cmd "${args[@]}" -o /dev/null -w 'HTTP %{http_code} remote=%{remote_ip} connect=%{time_connect}s total=%{time_total}s\n' "$scheme://$domain/" 2>&1); rc=$?
+  result=$(audit_cmd "${args[@]}" -o /dev/null -w 'HTTP %{http_code} remote=%{remote_ip} connect=%{time_connect}s total=%{time_total}s\n' "$scheme://$url_authority/" 2>&1); rc=$?
   code=$(printf '%s\n' "$result" | sed -nE 's/^HTTP ([0-9]{3}).*/\1/p' | tail -n1)
   printf '%s [%s]\n' "$(printf '%s' "$result" | tr '\r\n' ' ' | cut -c1-350)" "$(audit_http_classify "${code:-000}" "$rc")"
 }
@@ -986,15 +1071,20 @@ audit_path_ok() {
 }
 audit_route_http() {
   local label="$1" scheme="$2" d="$3" ip="$4" port="$5" path="$6" original=80 result rc code type
+  local url_authority="$d"
   # Let the requested curl deadline finish even if the generic command budget is shorter.
   local AUDIT_TIMEOUT=$((AUDIT_HTTP_TIMEOUT+2))
   local args=(curl -q --noproxy '*' -sS --connect-timeout 3 --max-time "$AUDIT_HTTP_TIMEOUT")
   [ "$scheme" = https ] && original=443
   if [ "$label" != PUBLIC ]; then
-    args+=(-k --connect-to "$d:$original:$ip:$port")
+    args+=(-k)
+    if ! audit_curl_pin "$d" "$original" "$ip" "$port"; then
+      printf 'APP_ROUTE %s %s %s %s => NOT CHECKED (curl cannot safely pin local endpoint)\n' "$d" "$label" "$scheme" "$path"
+      return 0
+    fi
     [ "$label" = BACKEND ] && args+=(-H 'X-Forwarded-Proto: https')
   fi
-  result=$(audit_cmd "${args[@]}" -o /dev/null -w '%{http_code} %{content_type}' "$scheme://$d$path" 2>/dev/null); rc=$?
+  result=$(audit_cmd "${args[@]}" -o /dev/null -w '%{http_code} %{content_type}' "$scheme://$url_authority$path" 2>/dev/null); rc=$?
   code=${result%% *}; type=${result#* }
   [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
   # Emit only a media type, never arbitrary header values or response bodies.
@@ -1054,7 +1144,7 @@ audit_web() {
     routes=$(printf '%s\n' "$ng" | audit_config_lines)
     if [ -z "$routes" ] || [ "$rc" -ne 0 ]; then
       routes+=$'\n'
-      for f in /www/server/panel/vhost/nginx/*.conf /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf /etc/nginx/vhosts/*/*.conf /etc/nginx/fastpanel2-sites/*/*.conf /home/*/conf/web/*/nginx.conf /usr/local/directadmin/data/users/*/nginx.conf; do
+      for f in /www/server/panel/vhost/nginx/*.conf /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf /etc/nginx/vhosts/*/*.conf /etc/nginx/fastpanel2-sites/*/*.conf /home/*/conf/web/*/nginx.conf /home/*/conf/web/*.nginx.conf /home/*/conf/web/*.nginx.ssl.conf /usr/local/directadmin/data/users/*/nginx.conf; do
         [ -f "$f" ] || continue
         routes+=$( { printf '# configuration file %s:\n' "$f"; cat "$f"; } | audit_config_lines)
         routes+=$'\n'
@@ -1065,7 +1155,7 @@ audit_web() {
     printf '%s\n' "$routes" | head -n 180 | cut -c1-1000
     [ -n "$AUDIT_DOMAIN" ] && { echo "--- target domain configuration ---"; printf '%s\n' "$routes" | grep -F "$AUDIT_DOMAIN" | head -n 30 | cut -c1-1000; }
     echo "--- configured upstream endpoints vs actual listeners ---"
-    mapfile -t targets < <(printf '%s\n' "$routes" | awk '$2 ~ /^(proxy_pass|fastcgi_pass|uwsgi_pass|scgi_pass|grpc_pass)$/ {print $3} $2=="server" && $3 ~ /^(127\.|localhost:|\[::1\]:|unix:)/ {print $3}' | sort -u | head -n 100)
+    mapfile -t targets < <(printf '%s\n' "$routes" | awk '$2 ~ /^(proxy_pass|fastcgi_pass|uwsgi_pass|scgi_pass|grpc_pass)$/ {print $3} $2=="server" && $3 ~ /^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:|localhost:|\[[0-9a-fA-F:]+\]:|unix:)/ {print $3}' | sort -u | head -n 100)
     for target in "${targets[@]}"; do
       local endpoint_status
       endpoint_status=$(audit_upstream "$target")
@@ -1090,7 +1180,7 @@ audit_web() {
     records+=$'\n'
     if [ "$apache_rc" -ne 0 ]; then
       echo "[!] Apache -S incomplete; reading known vhost paths (on-disk candidates)."
-      records+=$(for f in /www/server/panel/vhost/apache/*.conf /etc/apache2/sites-enabled/* /etc/apache2/vhosts/*/*.conf /etc/httpd/conf.d/*.conf /etc/apache2/fastpanel2-sites/*/*.conf /etc/httpd/fastpanel2-sites/*/*.conf /home/*/conf/web/*/apache2.conf /usr/local/directadmin/data/users/*/httpd.conf /var/www/vhosts/system/*/conf/httpd.conf /etc/apache2/conf/httpd.conf /usr/local/apache/conf/httpd.conf; do
+      records+=$(for f in /www/server/panel/vhost/apache/*.conf /etc/apache2/sites-enabled/* /etc/apache2/vhosts/*/*.conf /etc/httpd/conf.d/*.conf /etc/apache2/fastpanel2-sites/*/*.conf /etc/httpd/fastpanel2-sites/*/*.conf /home/*/conf/web/*/apache2.conf /home/*/conf/web/*.httpd.conf /home/*/conf/web/*.httpd.ssl.conf /usr/local/directadmin/data/users/*/httpd.conf /var/www/vhosts/system/*/conf/httpd.conf /etc/apache2/conf/httpd.conf /usr/local/apache/conf/httpd.conf; do
         [ -f "$f" ] || continue
         awk 'tolower($1)=="servername"{print "primary",$2} tolower($1)=="serveralias"{for(i=2;i<=NF;i++)print "alias",$i}' "$f"
       done)
@@ -1129,7 +1219,7 @@ audit_web() {
     printf 'SITE INVENTORY SHA256 %s (sorted hostnames only)\n' "$(printf '%s\n' "${AUDIT_DISCOVERED_DOMAINS[@]}" | sed '/^$/d' | LC_ALL=C sort -u | sha256sum | awk '{print $1}')"
   fi
   echo "--- HTTP GET results (local origin; no redirects; local TLS verification disabled) ---"
-  local count=0 skipped=0 start_seconds front_ip backend_status
+  local count=0 skipped=0 start_seconds front_ip backend_status backend_ip
   local front_http front_https front_result front_code responding=0 attention=0 incomplete=0
   echo "HTTP limits: names=$AUDIT_MAX_SITES budget=${AUDIT_HTTP_BUDGET}s per_request=${AUDIT_HTTP_TIMEOUT}s (budget checked between sites; bounded requests may finish later)"
   echo "--- Application metadata (read-only; no config secrets, no PHP execution) ---"
@@ -1207,13 +1297,15 @@ audit_web() {
           if [ "$s" = http ]; then front_http=$front_code; else front_https=$front_code; fi
         done
         while IFS= read -r target; do
-          if [[ "$target" =~ ^(https?)://(127\.0\.0\.1|localhost):([0-9]{1,5})(/)?\;?$ ]]; then
-            s="${BASH_REMATCH[1]}"; p="${BASH_REMATCH[3]}"
-            backend_status=$(audit_local_port_status 127.0.0.1 "$p")
+          if [[ "$target" =~ ^(https?)://([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|localhost|\[[0-9a-fA-F:]+\]):([0-9]{1,5})(/)?\;?$ ]]; then
+            s="${BASH_REMATCH[1]}"; backend_ip="${BASH_REMATCH[2]}"; p="${BASH_REMATCH[3]}"
+            [ "$backend_ip" = localhost ] && backend_ip=127.0.0.1
+            if ! audit_local_address "$backend_ip"; then continue; fi
+            backend_status=$(audit_local_port_status "$backend_ip" "$p")
             if [[ "$backend_status" == LISTENER* ]]; then
-              audit_http BACKEND "$s" "$d" 127.0.0.1 "$p"
-              [ "$app_probe" = 1 ] && [ "$d" = "$AUDIT_DOMAIN" ] && audit_route_pair BACKEND "$s" "$d" 127.0.0.1 "$p" "$app_wp" "$start_seconds"
-            else echo "BACKEND $s://$d/ via 127.0.0.1:$p => $backend_status"; fi
+              audit_http BACKEND "$s" "$d" "$backend_ip" "$p"
+              [ "$app_probe" = 1 ] && [ "$d" = "$AUDIT_DOMAIN" ] && audit_route_pair BACKEND "$s" "$d" "$backend_ip" "$p" "$app_wp" "$start_seconds"
+            else echo "BACKEND $s://$d/ via $backend_ip:$p => $backend_status"; fi
           fi
         done < <(printf '%s\n' "$directives" | awk '$2=="proxy_pass"{print $3}' | sort -u | head -n 4)
         if [ "$app_probe" = 1 ] && [ -n "$app_front" ]; then
@@ -1369,7 +1461,7 @@ audit_logs() {
   echo "--- key upstream failures across site error logs (last 300 lines/file, capped) ---"
   # Bound file count and work; keep source names so the affected vhost is clear.
   count=0
-  for f in /www/wwwlogs/*.error.log /var/log/nginx/*error*.log /var/log/nginx/domains/*.error.log /var/www/httpd-logs/*.error.log /var/www/vhosts/system/*/logs/proxy_error_log; do
+  for f in /www/wwwlogs/*.error.log /var/log/nginx/*error*.log /var/log/nginx/domains/*.error.log /var/log/httpd/domains/*.error.log /var/log/apache2/domains/*.error.log /var/www/httpd-logs/*.error.log /var/www/vhosts/system/*/logs/proxy_error_log; do
     [ -r "$f" ] && [ -f "$f" ] || continue
     ((count+=1)); [ "$count" -le 100 ] || { echo "[!] upstream scan limited to 100 logs"; break; }
     audit_cmd tail -n 300 "$f" | grep -iE 'connect\(\) failed|upstream timed out|no live upstreams|upstream prematurely closed|SSL_do_handshake|no such file or directory.*upstream' | tail -n 2 | sed "s|^|$f: |" | cut -c1-900
@@ -1673,18 +1765,21 @@ audit_panel_listener_ports() {
 
 audit_panel_http() {
   local name="$1" scheme="$2" host="$3" port="$4" address="$5" path="$6" mode="$7"
-  local result rc code
+  local result rc code url_authority="$host:$port"
   local AUDIT_TIMEOUT=$((AUDIT_PANEL_TIMEOUT+2))
   local args=(curl -q --noproxy '*' -sS --connect-timeout 3 --max-time "$AUDIT_PANEL_TIMEOUT")
   # Local diagnostic probe only: separate transport/API response from trust.
   # Never send credentials, store bodies, follow redirects, or use an unknown URL.
   if [ "$mode" = LOCAL ]; then
     [ "$scheme" != https ] || args+=(-k)
-    args+=(--connect-to "$host:$port:$address:$port")
-  elif [ "$mode" = TLS_VERIFY ]; then
-    args+=(--connect-to "$host:$port:$address:$port")
   fi
-  result=$(audit_cmd "${args[@]}" -o /dev/null -w 'HTTP %{http_code} connect=%{time_connect}s ttfb=%{time_starttransfer}s total=%{time_total}s bytes=%{size_download}' "$scheme://$host:$port$path" 2>&1); rc=$?
+  if [[ "$mode" = LOCAL || "$mode" = TLS_VERIFY ]]; then
+    if ! audit_curl_pin "$host" "$port" "$address" "$port"; then
+      printf 'PANEL %s %s %s://%s:%s%s => NOT CHECKED (curl cannot safely pin local endpoint)\n' "$name" "$mode" "$scheme" "$host" "$port" "$path"
+      return 2
+    fi
+  fi
+  result=$(audit_cmd "${args[@]}" -o /dev/null -w 'HTTP %{http_code} connect=%{time_connect}s ttfb=%{time_starttransfer}s total=%{time_total}s bytes=%{size_download}' "$scheme://$url_authority$path" 2>&1); rc=$?
   code=$(printf '%s\n' "$result" | sed -nE 's/.*HTTP ([0-9]{3}).*/\1/p' | tail -n1)
   printf 'PANEL %s %s %s://%s:%s%s => %s [%s]\n' "$name" "$mode" "$scheme" "$host" "$port" "$path" "$(printf '%s' "$result" | tr '\r\n' ' ' | cut -c1-300)" "$(audit_http_classify "${code:-000}" "$rc")"
   return "$rc"
@@ -2051,8 +2146,9 @@ audit_firewall_health() {
 
 main_audit() {
 audit_detect
-echo "SERVER AUDIT REPORT v3.6.0"
+echo "SERVER AUDIT REPORT v3.7.0"
 echo "Bash: $BASH_VERSION (mode=$AUDIT_BASH_MODE)"
+echo "HTTP client pinning: $AUDIT_CURL_MODE"
 echo "History: last $AUDIT_HISTORY_DAYS days, current and previous retained boot; target: ${AUDIT_DOMAIN:-auto}; path: ${AUDIT_PATH:-auto}"
 echo "Host: $(hostname)   Date: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
 echo "===================================================="
@@ -2097,6 +2193,7 @@ echo "Подробности по каждому пункту — в соотв�
 
 # High-priority incident evidence first: it must survive report truncation.
 audit_runtime_pressure
+audit_ipc_pressure
 audit_boot_history
 audit_service_inventory
 audit_package_health
@@ -2805,6 +2902,7 @@ paste_prepare() {
       if(match(t,/HTTP [0-9][0-9][0-9]/))code=substr(t,RSTART+5,3)
       if(t ~ /NO MATCHING LISTENER|NO LOCAL LISTENER/)code="NO_LISTENER"
       else if(t ~ /ORIGIN BINDING UNKNOWN OR UNAVAILABLE/)code="ORIGIN_UNKNOWN"
+      else if(t ~ /NOT CHECKED/)code="NOT_CHECKED"
       else if(t ~ /TIMEOUT|timed out|curl: \(28\)/)code=code "/TIMEOUT"
       else if(t ~ /CONNECT FAILURE|Connection refused|curl: \(7\)/)code=code "/CONNECT_FAILURE"
       else if(t ~ /TLS FAILURE/)code=code "/TLS_FAILURE"
@@ -2915,7 +3013,8 @@ paste_prepare() {
           if(t ~ /^--- /)flush_traffic()
         }
       }
-      if(t ~ /^(LIVE_CPU|LOAD_SNAPSHOT|DB_ACTIVITY) /){add(t,10);next}
+      if(t ~ /^(LIVE_CPU|LOAD_SNAPSHOT|DB_ACTIVITY|IPC_SEM|IPC_FINDING|IPC_LOG|KERNEL_LIMIT|KERNEL_FINDING) /){add(t,10);next}
+      if(t ~ /^(IPC_SEM_OWNER|IPC_OWNER_NAME) /){add(t,8);next}
       if(title[section] ~ /WEB \/ PHP \/ DB ERROR/){
         if(t ~ /^--- \/.* ---$/){error_source=t;sub(/^--- /,"",error_source);sub(/ ---$/,"",error_source);add(t,4);next}
         if(t ~ /^--- /)error_source=""
