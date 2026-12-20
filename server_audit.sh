@@ -2241,7 +2241,7 @@ audit_adapt_cmd() {
 }
 
 audit_adapt_module() {
-  local module="$1" f bin day file tls_domain
+  local module="$1" f bin day file tls_domain tls_port
   case "$module" in
     ipc)
       audit_adapt_cmd sem_limits sysctl kernel.sem
@@ -2291,8 +2291,8 @@ audit_adapt_module() {
       # Potentially expensive scans run at reduced priority and under deadline.
       for f in /var /home /www; do
         [ -d "$f" ] || continue
-        audit_adapt_cmd disk_top nice -n 19 du -x -d1 "$f"
-        audit_adapt_cmd inode_top nice -n 19 du --inodes -x -d1 "$f"
+        audit_adapt_cmd disk_top bash -c 'set -o pipefail; nice -n 19 du -x -d1 "$1" | sort -nr | head -n 25' bash "$f"
+        audit_adapt_cmd inode_top bash -c 'set -o pipefail; nice -n 19 du --inodes -x -d1 "$1" | sort -nr | head -n 25' bash "$f"
       done
       ;;
     network)
@@ -2335,7 +2335,36 @@ audit_adapt_module() {
       audit_adapt_cmd tls_client openssl version
       audit_adapt_cmd tls_listeners ss -lntp
       if audit_systemd; then audit_adapt_cmd tls_timers systemctl list-timers --all --no-pager; fi
-      echo "ADAPT_NOTE TLS root/chain/name checks require a known hostname and endpoint; see primary HTTP/TLS evidence."
+      tls_domain="$AUDIT_DOMAIN"; tls_port=443
+      if [ -z "$tls_domain" ] && [ -n "${AUDIT_ADAPT_PRIMARY:-}" ]; then
+        tls_domain=$(awk '/^## /{sec=$0} sec~/WEB STACK/&&/^SITE RESULT /&&/TLS_FAILURE/{print $3;exit}' "$AUDIT_ADAPT_PRIMARY")
+      fi
+      if [ -z "$tls_domain" ] && [ -n "$AUDIT_PANEL_HOST" ] && [ -n "$AUDIT_PANEL_PORT" ]; then tls_domain="$AUDIT_PANEL_HOST"; tls_port="$AUDIT_PANEL_PORT"; fi
+      if [ "${SKIP_HTTP:-0}" = 1 ]; then echo "ADAPT_CHECK id=tls_certificate status=SKIPPED reason=skip_http"
+      elif ! audit_domain_ok "$tls_domain"; then echo "ADAPT_CHECK id=tls_certificate status=SKIPPED reason=no_known_hostname"
+      elif ! has openssl || ! has ss; then echo "ADAPT_CHECK id=tls_certificate status=SKIPPED reason=missing_tool"
+      else
+        # Resolve no external DNS. Only probe a unique local IPv4 listener with
+        # the known hostname as SNI; never guess among multiple interfaces.
+        audit_adapt_cmd tls_certificate bash -c '
+          set -o pipefail
+          host="$1"; port="$2"; wild=0
+          declare -A addrset=()
+          while read -r state rq sq bind rest; do
+            [[ "$bind" == *:"$port" ]] || continue
+            addr=${bind%:*}
+            if [[ "$addr" == "*" || "$addr" == 0.0.0.0 ]]; then wild=1
+            elif [[ "$addr" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then addrset[$addr]=1; fi
+          done < <(ss -H -lnt)
+          addr=""
+          if (("${#addrset[@]}"==1)); then for a in "${!addrset[@]}"; do addr="$a"; done
+          elif (("${#addrset[@]}"==0 && wild)); then addr=127.0.0.1; fi
+          if [ -z "$addr" ]; then echo "No unique local IPv4 listener; certificate probe unavailable"; exit 3; fi
+          printf "Local certificate candidate: %s via %s:%s (metadata only)\n" "$host" "$addr" "$port"
+          openssl s_client -connect "$addr:$port" -servername "$host" </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+        ' bash "$tls_domain" "$tls_port"
+      fi
+      echo "ADAPT_NOTE Local certificate metadata does not verify external routing, chain trust or hostname; see primary HTTP/TLS evidence."
       ;;
   esac
 }
@@ -2464,7 +2493,7 @@ audit_incident_summary() {
     sec ~ /IPC \/ KERNEL/ && /^KERNEL_FINDING / {kernel++;if(kernel<=3)kl[kernel]=$0}
     sec ~ /CONTROL PANEL/ && /^PANEL / && $0~/\[TIMEOUT\]|\[CONNECT FAILURE\]|\[TLS FAILURE\]|HTTP 5[0-9][0-9]/ {panel++}
     sec ~ /BOOT HISTORY/ && /Out of memory: Killed process|oom-kill/ {oom++}
-    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_MODULE / {if(val("status")=="START")started++;else if(val("status")=="SKIPPED")mskip++}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_MODULE / {if(val("status")=="START")started++;else if(val("status")=="END")ended++;else if(val("status")=="SKIPPED")mskip++}
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_CHECK / {st=val("status");if(st=="OK")ok++;else if(st=="SKIPPED")skip++;else if(st=="ERROR"||st=="TIMEOUT")err++}
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT sem_arrays=[0-9]+$/ {sem_now=val("sem_arrays")}
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT sem_allocated=[0-9]+$/ {sem_alloc_now=val("sem_allocated")}
@@ -2473,6 +2502,8 @@ audit_incident_summary() {
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT db_Innodb_row_lock_current_waits=[0-9]+$/ {db_now=val("db_Innodb_row_lock_current_waits")}
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT db_waits_(legacy|modern)=[0-9]+$/ {split($2,a,"=");if(a[2]+0>lock_rows)lock_rows=a[2]+0;lock_seen=1}
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT repeat_cpu_samples=/ {repeat_cpu=$0}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT web_sample_worker_capacity=[0-9]+$/ {worker_samples+=val("web_sample_worker_capacity")}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT web_sample_database_error=[0-9]+$/ {db_error_samples+=val("web_sample_database_error")}
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT net_delta_/ {split($2,a,"=");if(a[2]+0>0&&a[1]!~/OutSegs$/){net_count++;if(net_count<=5)net[net_count]=$2}}
     END {
       print "===================================================="
@@ -2501,6 +2532,9 @@ audit_incident_summary() {
       if(cpu_seen&&(cpu>=80||io>=15||steal>=10||blocked>=1)){finding("runtime_pressure","WARNING","observed","Short CPU/IO sample exceeds heuristic threshold");evidence("runtime_pressure","LIVE",cpu_line);missing("runtime_pressure","Compare repeated samples, process metrics and historical workload")}
       if(mem_seen&&mem_pct<10){finding("memory_pressure","WARNING","observed","Available memory below 10 percent in primary sample");evidence("memory_pressure","LIVE",mem_line);missing("memory_pressure","Compare memory pressure over time and cgroup/service limits; no automatic SWAP changes")}
       if(dbwait||db_now+0>0||lock_rows>0){finding("database_waits","WARNING","hypothesis","Database wait states/lock rows observed; not proof of cause of site failure");for(i=1;i<=dbwait&&i<=3;i++)evidence("database_waits","LIVE",db[i]);if(db_now!="")evidence("database_waits","ADAPTIVE","current InnoDB row lock waits=" db_now);if(lock_seen)evidence("database_waits","ADAPTIVE","lock wait table rows=" lock_rows+0);missing("database_waits","Correlate current lock counts with affected application and timing")}
+      if(worker_samples){finding("web_worker_capacity","WARNING","historical","Worker-capacity signals in bounded web logs");evidence("web_worker_capacity","ADAPTIVE","sampled lines=" worker_samples);missing("web_worker_capacity","Current pool/worker counts and timestamps needed to attribute outage")}
+      if((badsite||backends)&&(dbwait||db_now+0>0||lock_rows>0))print "DIAG_LINK web_health -> database_waits: co-observed; dependency and event timing must be established before attributing the site failure"
+      if(db_error_samples)print "DIAG_EVIDENCE id=database_waits source=ADAPTIVE: sampled web DB error lines=" db_error_samples " (may be historical)"
       if(repeat_cpu!="")evidence("runtime_sample","ADAPTIVE",repeat_cpu)
       if(net_count){finding("network_counters","INFO","observed","Kernel TCP/IP error or retransmit counters increased during short sample");for(i=1;i<=net_count&&i<=5;i++)evidence("network_counters","ADAPTIVE",net[i]);missing("network_counters","Compare rates, interface counters and external endpoint measurements before attributing packet loss")}
       if(disk){finding("storage_pressure","HIGH","observed","Filesystem or inode pressure");for(i=1;i<=disk&&i<=3;i++)evidence("storage_pressure","STORAGE",dl[i])}
@@ -2508,8 +2542,8 @@ audit_incident_summary() {
       if(panel){finding("panel_response","WARNING","observed","Panel HTTP/TLS transport or server error");evidence("panel_response","PANEL","affected probe rows=" panel);missing("panel_response","TLS name mismatch by IP and historical logs do not establish panel outage")}
       if(oom){finding("historical_oom","WARNING","historical","OOM-related lines in retained boot logs");evidence("historical_oom","BOOT","matching lines=" oom " (not unique events)")}
       if(!n)print "DIAG_NOTE No configured rule matched available evidence; not a clean bill of health."
-      printf "DIAG_COVERAGE primary_exit=%s ipc_sample=%s cpu_sample=%s sites=%d sites_not_checked=%d adaptive_started=%d adaptive_modules_skipped=%d checks_ok=%d checks_skipped=%d checks_error_or_timeout=%d\n",rc,ipc?"yes":"no",cpu_seen?"yes":"no",sites,site_skip,started,mskip,ok,skip,err
-      if(rc!=0||skip||err||mskip||site_skip||mode=="quick")print "DIAG_MISSING coverage: incomplete or intentionally limited checks; see individual statuses and full report."
+      printf "DIAG_COVERAGE primary_exit=%s ipc_sample=%s cpu_sample=%s sites=%d sites_not_checked=%d adaptive_started=%d adaptive_ended=%d adaptive_modules_skipped=%d checks_ok=%d checks_skipped=%d checks_error_or_timeout=%d\n",rc,ipc?"yes":"no",cpu_seen?"yes":"no",sites,site_skip,started,ended,mskip,ok,skip,err
+      if(rc!=0||skip||err||mskip||site_skip||started!=ended||!ipc||!cpu_seen||mode=="quick")print "DIAG_MISSING coverage: incomplete or intentionally limited checks; see individual statuses and full report."
       print "DIAG_NOTE Summary is not a substitute for source logs, live verification or administrator judgement."
       print "===================================================="
     }' "$1"
@@ -3430,7 +3464,7 @@ paste_prepare() {
         }
       }
       if(t ~ /^(LIVE_CPU|LOAD_SNAPSHOT|DB_ACTIVITY|IPC_SEM|IPC_FINDING|IPC_LOG|KERNEL_LIMIT|KERNEL_FINDING) /){add(t,10);next}
-      if(t ~ /^DIAG_(FINDING|EVIDENCE|MISSING|COVERAGE|POLICY|NOTE) /){add(t,10);next}
+      if(t ~ /^DIAG_(FINDING|EVIDENCE|MISSING|COVERAGE|POLICY|NOTE|LINK) /){add(t,10);next}
       if(t ~ /^ADAPT_(PLAN|MODULE|CHECK|TOTAL|POLICY|FACT|TRIGGER) /){add(t,9);next}
       if(t ~ /^ADAPT_COMMAND /){add(t,7);next}
       if(t ~ /^SERVICE_FINDING /){add(t,10);next}
