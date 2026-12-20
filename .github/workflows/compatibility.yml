@@ -1,0 +1,43 @@
+name: Server Audit compatibility
+on:
+  push:
+    paths:
+      - 'server_audit.sh'
+      - 'tests/**'
+      - '.github/workflows/compatibility.yml'
+  pull_request:
+    paths:
+      - 'server_audit.sh'
+      - 'tests/**'
+      - '.github/workflows/compatibility.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shell-fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n server_audit.sh
+          for test in tests/legacy_traffic.sh tests/kernel_compat.sh tests/incident.sh tests/sites.sh tests/app_routes.sh tests/control_plane.sh; do
+            bash "$test" || exit 1
+          done
+  legacy-and-modern:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['centos:7', 'almalinux:8', 'debian:12', 'ubuntu:24.04']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run offline fixtures in distribution container
+        env:
+          AUDIT_TEST_IMAGE: ${{ matrix.image }}
+        run: |
+          docker pull "$AUDIT_TEST_IMAGE"
+          docker run --rm --network none -v "$PWD:/src:ro" -w /src "$AUDIT_TEST_IMAGE" bash -c 'bash --version | head -1; bash -n server_audit.sh && bash tests/legacy_traffic.sh && bash tests/kernel_compat.sh'
