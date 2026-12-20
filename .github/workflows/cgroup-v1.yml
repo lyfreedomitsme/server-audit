@@ -1,0 +1,28 @@
+name: Server Audit live cgroup v1 VM
+on:
+  push:
+    branches:
+      - 'develop/v4.0.0'
+    paths:
+      - 'tests/cgroup_v1_vm.sh'
+      - '.github/workflows/cgroup-v1.yml'
+      - 'server_audit.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  legacy-kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static cpio
+          if ! sudo find /boot -maxdepth 1 -name 'vmlinuz-*' -type f | grep -q .; then
+            sudo apt-get install -y --no-install-recommends linux-image-virtual
+          fi
+      - name: Boot real cgroup v1 guest and validate counters
+        run: bash tests/cgroup_v1_vm.sh
