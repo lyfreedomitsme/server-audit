@@ -31,8 +31,9 @@ def wait_for(fn, timeout=20):
         except (OSError,subprocess.SubprocessError):pass
         time.sleep(.2)
     raise AssertionError("service or incident did not reach expected state")
-def audit(label, mode="auto", focus="", domain="", http=False):
+def audit(label, mode="auto", focus="", domain="", http=False, spool_from=None):
     env=dict(os.environ,PASTE="0",SKIP_NET="1",SKIP_HTTP="0" if http else "1",AUDIT_MODE=mode,AUDIT_FOCUS=focus,AUDIT_DOMAIN=domain,AUDIT_REPORT_LINES="0",AUDIT_TIMEOUT="9",AUDIT_PACKAGE_TIMEOUT="6",AUDIT_ADAPT_BUDGET="40",AUDIT_ADAPT_MAX_COMMANDS="36",AUDIT_ADAPT_TIMEOUT="8",AUDIT_MAX_SITES="5",AUDIT_HTTP_TIMEOUT="3",AUDIT_HTTP_BUDGET="18",AUDIT_BOT_LINES="1000")
+    if spool_from is not None: env["TMPDIR"]=str(spool_from)
     t=time.monotonic()
     p=subprocess.Popen(["bash",str(SCRIPT)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,errors="replace",start_new_session=True)
     try:out,err=p.communicate(timeout=150)
@@ -43,6 +44,9 @@ def audit(label, mode="auto", focus="", domain="", http=False):
         if line.startswith(("DIAG_","LIVE_CGROUP ","SITE RESULT ","DB_LOCK_CURRENT ","ADAPT_PLAN ","ADAPT_TOTAL ","ADAPT_FACT db_","ADAPT_CHECK ","ADAPT_COMMAND id=disk_top:","ADAPT_COMMAND id=inode_top:","[!] filesystem","[!] inode usage")):
             print(line[:800],flush=True)
     assert p.returncode==0,err[-2500:]
+    if spool_from is not None:
+        assert "Report spool fallback:" in err, err[-2500:]
+        print("PASS: report spool fallback when requested filesystem is full",flush=True)
     assert "primary_exit=0" in out and "DIAG_COVERAGE " in out
     assert "REPORT TRUNCATED" not in out
     assert not re.search(r"unbound variable|syntax error near unexpected token|awk:.*syntax error",out+"\n"+err)
@@ -188,7 +192,7 @@ def storage():
         print("GROUND_TRUTH "+call(["df","-P",str(path)]).strip().replace("\n"," | "),flush=True)
         print("GROUND_TRUTH "+call(["df","-Pi",str(path)]).strip().replace("\n"," | "),flush=True)
     assert os.statvfs(paths[0]).f_bavail==0 and os.statvfs(paths[1]).f_favail==0
-    out=audit("disk_and_inode_full")
+    out=audit("disk_and_inode_full",spool_from=paths[0])
     require(out,"DIAG_FINDING id=storage_pressure")
     require(out,"ADAPT_PLAN module=disk")
     assert re.search(r"\[!\] filesystem.*100%.*audit-blocks",out)
