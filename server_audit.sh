@@ -672,10 +672,19 @@ audit_ipc_pressure() {
     audit_cmd tail -n 300 "$f" | awk -v f="$f" '/AH00023|AH01760|[Nn]o space left on device/ {n++;if(/mutex|semaphore|AH01760|opaque_lock/)m++} END{if(n)printf "IPC_LOG source=%s enospc_or_lock_errors=%d mutex_signals=%d (last 300 lines)\n",f,n,m}'
   done
 }
+# Do not alert on masked kernel paths (/proc/acpi etc.) or virtual sysfs.
+# Preserve real writable tmpfs (/run, /dev/shm, custom application mounts).
+audit_df_warnings() {
+  local kind="$1" flag="-P" threshold=90 label="filesystem"
+  if [ "$kind" = inode ]; then flag="-Pi"; threshold=80; label="inode usage"; fi
+  audit_cmd df -l "$flag" 2>&1 | awk -v t="$threshold" -v label="$label" '
+    NR==1 {print;next}
+    $5~/^[0-9]+%$/ && $5+0>=t && $6 !~ /^\/(proc|sys)(\/|$)/ {print "[!] " label " >=" t "%:",$0}'
+}
 audit_disk_pressure() {
   sep "INCIDENT — STORAGE / MEMORY PRESSURE"
-  audit_cmd df -l -P 2>&1 | awk 'NR==1 {print;next} $5+0>=90 {print "[!] filesystem >=90%:",$0}'
-  audit_cmd df -l -Pi 2>&1 | awk 'NR==1 {print;next} $5+0>=80 {print "[!] inode usage >=80%:",$0}'
+  audit_df_warnings blocks
+  audit_df_warnings inode
   if [ -r /proc/pressure/memory ]; then audit_exec cat /proc/pressure/memory; fi
   if [ -r /proc/pressure/io ]; then audit_exec cat /proc/pressure/io; fi
   audit_exec free -h
@@ -2339,6 +2348,7 @@ audit_disk_scan_targets() {
     while IFS= read -r path; do
       [[ "$path" == /* && "$path" != *$'\r'* && "$path" != *\\* ]] || continue
       [ -d "$path" ] && [ ! -L "$path" ] || continue
+      case "$path" in /proc|/proc/*|/sys|/sys/*) continue;; esac
       if has mountpoint && ! audit_cmd mountpoint -q -- "$path"; then continue; fi
       candidates+=("$path")
       (("${#candidates[@]}">=4)) && break
@@ -2695,8 +2705,8 @@ audit_quick_primary() {
     done
   fi
   sep "INCIDENT — STORAGE / MEMORY PRESSURE"
-  audit_cmd df -l -P 2>&1 | awk 'NR==1{print;next}$5+0>=90{print "[!] filesystem >=90%:",$0}'
-  audit_cmd df -l -Pi 2>&1 | awk 'NR==1{print;next}$5+0>=80{print "[!] inode usage >=80%:",$0}'
+  audit_df_warnings blocks
+  audit_df_warnings inode
   audit_exec df -h /
   sep "NETWORK — LOCAL PORTS / FIREWALL"
   audit_exec ss -lntp
