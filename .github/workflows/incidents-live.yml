@@ -1,0 +1,49 @@
+name: Server Audit live incident scenarios
+on:
+  push:
+    branches:
+      - 'develop/v4.0.0'
+    paths:
+      - 'server_audit.sh'
+      - 'tests/incidents_live.py'
+      - '.github/workflows/incidents-live.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [web, database, oom, storage]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build isolated scenario image
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          case "$SCENARIO" in
+            web) packages='nginx apache2 php8.3-fpm';;
+            database) packages='mariadb-server';;
+            *) packages='';;
+          esac
+          docker build --build-arg EXTRA="$packages" -t audit-incident-ci - <<'DOCKER'
+          FROM ubuntu:24.04
+          ARG EXTRA
+          RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d && chmod +x /usr/sbin/policy-rc.d && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 procps iproute2 util-linux sysstat lsof coreutils curl ca-certificates $EXTRA && rm -rf /var/lib/apt/lists/*
+          DOCKER
+      - name: Reproduce actual incident and audit
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          args=()
+          memory=768m
+          if [ "$SCENARIO" = oom ]; then memory=256m; fi
+          if [ "$SCENARIO" = storage ]; then
+            args+=(--tmpfs /mnt/audit-blocks:rw,size=16m,nr_inodes=4096 --tmpfs /mnt/audit-inodes:rw,size=16m,nr_inodes=512)
+          fi
+          docker run --rm --init --network none --cpus=2 --memory="$memory" --memory-swap="$memory" --pids-limit=256 --ipc=private --security-opt=no-new-privileges -e CI=true -e AUDIT_ISOLATED_LOAD_TEST=1 -v "$PWD:/src:ro" -w /src "${args[@]}" audit-incident-ci python3 -u tests/incidents_live.py "$SCENARIO"
