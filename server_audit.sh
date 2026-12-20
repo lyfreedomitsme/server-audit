@@ -497,7 +497,13 @@ audit_boot_history() {
     [ -f "$f" ] && stat -c '%y %s %n' "$f"
   done | sort -r | head -n 12
   echo "--- dmesg (current boot only) ---"
-  audit_cmd dmesg -T 2>&1 | grep -iE 'oom|out of memory|killed process|denied|not permitted|I/O error' | tail -n 25
+  audit_cmd dmesg -T 2>&1 | grep -iE 'oom|out of memory|killed process|denied|not permitted|I/O error|nf_conntrack.*table full' | tail -n 25
+  echo "--- retained plain-text system logs (bounded fallback; may be historical, syslog timestamps may lack year) ---"
+  local syslog
+  for syslog in /var/log/messages /var/log/messages.1 /var/log/syslog /var/log/syslog.1 /var/log/kern.log /var/log/kern.log.1; do
+    [ -r "$syslog" ] && [ -f "$syslog" ] || continue
+    audit_cmd tail -n 1500 "$syslog" | awk -v f="$syslog" 'tolower($0) ~ /out of memory|oom-kill|killed process|i\/o error|nf_conntrack.*table full|failed to start.*(apache|httpd|nginx|mariadb|mysql|php)|ah00023|ah01760/ {print "SYSLOG " f " " $0}' | tail -n 15 | cut -c1-800
+  done
 }
 audit_service_inventory() {
   sep "INCIDENT — SERVICES / AUTOSTART / RESTART HISTORY"
@@ -511,9 +517,16 @@ audit_service_inventory() {
       sort -u | head -n 60
     )
     for u in "${units[@]}"; do
+      # An uninstantiated template cannot have live process/state properties.
+      [[ "$u" != *@.service ]] || continue
       echo "--- $u ---"
       state=$(audit_cmd systemctl show "$u" --no-pager -p LoadState -p ActiveState -p SubState -p UnitFileState -p Result -p ExecMainStatus -p NRestarts -p ActiveEnterTimestamp -p InactiveEnterTimestamp -p FragmentPath -p MemoryCurrent -p MemoryPeak -p MemoryMax -p TasksCurrent -p TasksMax 2>&1)
-      printf '%s\n' "$state"
+      printf '%s\n' "$state" | sed -E 's/^(MemoryCurrent|MemoryPeak|TasksCurrent)=18446744073709551615$/\1=unavailable/; s/^(MemoryMax|TasksMax)=18446744073709551615$/\1=unlimited-or-unavailable/'
+      if grep -qx 'SubState=auto-restart' <<< "$state"; then
+        printf 'SERVICE_FINDING %s auto-restart loop; check exit status and startup logs (may not appear in systemctl --failed)\n' "$u"
+      elif grep -qx 'ActiveState=failed' <<< "$state"; then
+        printf 'SERVICE_FINDING %s failed; check exit status and startup logs\n' "$u"
+      fi
       enabled=$(audit_cmd systemctl is-enabled "$u" 2>&1 | tail -n 1)
       echo "is-enabled: $enabled"
       if [ "$enabled" = disabled ] && grep -qx 'ActiveState=active' <<< "$state"; then
@@ -531,7 +544,7 @@ audit_service_inventory() {
     done
     # One journal query per boot for all discovered units, separate time windows.
     local args=()
-    for u in "${units[@]}"; do args+=(-u "$u"); done
+    for u in "${units[@]}"; do [[ "$u" != *@.service ]] && args+=(-u "$u"); done
     if (("${#args[@]}")); then
       for boot in 0 -1; do
         echo "--- service lifecycle/errors boot=$boot, last ${AUDIT_HISTORY_DAYS} days (up to 3000 source lines) ---"
@@ -3020,6 +3033,8 @@ paste_prepare() {
         }
       }
       if(t ~ /^(LIVE_CPU|LOAD_SNAPSHOT|DB_ACTIVITY|IPC_SEM|IPC_FINDING|IPC_LOG|KERNEL_LIMIT|KERNEL_FINDING) /){add(t,10);next}
+      if(t ~ /^SERVICE_FINDING /){add(t,10);next}
+      if(t ~ /^SYSLOG /){add(t,7);next}
       if(t ~ /^(IPC_SEM_OWNER|IPC_OWNER_NAME) /){add(t,8);next}
       if(title[section] ~ /WEB \/ PHP \/ DB ERROR/){
         if(t ~ /^--- \/.* ---$/){error_source=t;sub(/^--- /,"",error_source);sub(/ ---$/,"",error_source);add(t,4);next}
