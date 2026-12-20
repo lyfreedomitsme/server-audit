@@ -39,6 +39,7 @@ exec >/dev/console 2>&1
 set -e
 trap 'rc=$?; echo "V1_GUEST_EXIT=$rc"; poweroff -f' EXIT
 source /functions.sh
+mount -t tmpfs -o size=1m tmpfs /sys/fs/cgroup
 mkdir -p /sys/fs/cgroup/{cpu,memory,pids}
 mount -t cgroup -o cpu,cpuacct cgroup /sys/fs/cgroup/cpu
 mount -t cgroup -o memory cgroup /sys/fs/cgroup/memory
