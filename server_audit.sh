@@ -595,15 +595,9 @@ audit_history_evidence() {
     done | tail -n 30
   fi
 }
-audit_ipc_pressure() {
-  sep "INCIDENT — IPC / KERNEL RESOURCE LIMITS"
-  echo "Current IPC namespace only; counts are snapshots. No IPC objects or kernel settings are modified."
-  local semmsl semmns semopm semmni
-  if [ -r /proc/sys/kernel/sem ] && [ -r /proc/sysvipc/sem ] &&
-      read -r semmsl semmns semopm semmni < /proc/sys/kernel/sem &&
-      [[ "$semmni" =~ ^[1-9][0-9]*$ && "$semmns" =~ ^[1-9][0-9]*$ ]]; then
-    # Use procfs rather than locale/version-dependent ipcs table layout.
-    audit_cmd awk -v maxa="$semmni" -v maxs="$semmns" -v per="$semmsl" -v ops="$semopm" '
+audit_sem_summary() {
+  local maxa="$1" maxs="$2" per="$3" ops="$4"
+  awk -v maxa="$maxa" -v maxs="$maxs" -v per="$per" -v ops="$ops" '
       NR==1 {for(i=1;i<=NF;i++){if($i=="nsems")ns=i;if($i=="uid")u=i;if($i=="otime")ot=i}next}
       ns && u && $ns ~ /^[0-9]+$/ {arrays++;total+=$ns;owners[$u]++;if(ot && $ot==0)unused[$u]++}
       END {
@@ -618,7 +612,17 @@ audit_ipc_pressure() {
           printf "IPC_SEM_OWNER uid=%s arrays=%d never_operated=%d (not proof of stale resources)\n",best,n,unused[best]+0
           delete owners[best]
         }
-      }' /proc/sysvipc/sem
+      }'
+}
+audit_ipc_pressure() {
+  sep "INCIDENT — IPC / KERNEL RESOURCE LIMITS"
+  echo "Current IPC namespace only; counts are snapshots. No IPC objects or kernel settings are modified."
+  local semmsl semmns semopm semmni
+  if [ -r /proc/sys/kernel/sem ] && [ -r /proc/sysvipc/sem ] &&
+      read -r semmsl semmns semopm semmni < /proc/sys/kernel/sem &&
+      [[ "$semmni" =~ ^[1-9][0-9]*$ && "$semmns" =~ ^[1-9][0-9]*$ ]]; then
+    # Use procfs rather than locale/version-dependent ipcs table layout.
+    audit_sem_summary "$semmni" "$semmns" "$semmsl" "$semopm" < /proc/sysvipc/sem
     if has ipcs; then
       audit_cmd ipcs -s 2>/dev/null | awk '$1~/^0x[0-9a-fA-F]+$/&&$2~/^[0-9]+$/{n[$3]++} END{for(k in n)printf "%d %s\n",n[k],k}' | sort -nr | head -n 12 | awk '{print "IPC_OWNER_NAME arrays=" $1 " owner=" $2}'
     fi
@@ -665,7 +669,7 @@ audit_disk_pressure() {
   fi
 }
 audit_local_port_status() {
-  # For a loopback endpoint: exact port and matching IPv4/IPv6/wildcard listener.
+  # For a local endpoint: exact port and matching IPv4/IPv6/wildcard listener.
   # IPv6 wildcard can be v6-only; the optional HTTP probe is stronger evidence.
   local host="$1" port="$2"
   [ "$TCP_OK" = 1 ] || { echo "UNKNOWN (ss unavailable)"; return; }
@@ -720,12 +724,12 @@ audit_http_classify() {
 # No DNS fallback for local probes: either pin the destination or skip.
 audit_curl_pin() {
   local host="$1" original="$2" ip="$3" port="$4"
-  if [ "$host" = "$ip" ] && [ "$original" = "$port" ] &&
-      [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ || "$ip" =~ ^\[[0-9a-fA-F:]+\]$ ]]; then
-    return 0
-  fi
   if [ "${AUDIT_CURL_MODE:-unavailable}" = connect-to ]; then
     args+=(--connect-to "$host:$original:$ip:$port")
+    return 0
+  fi
+  if [ "$host" = "$ip" ] && [ "$original" = "$port" ] &&
+      [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ || "$ip" =~ ^\[[0-9a-fA-F:]+\]$ ]]; then
     return 0
   fi
   # curl 7.29 (CentOS 7) supports IPv4 --resolve but not --connect-to.
@@ -2827,6 +2831,7 @@ paste_prepare() {
       if(x ~ /oom-kill|killed process|out of memory/)return "OOM"
       if(x ~ /max_children|maximum number of processes/)return "PHP capacity"
       if(x ~ /systemctl disable|systemctl stop|disabled|inactive \(dead\)/)return "autostart/stopped"
+      if(x ~ /ah00023|ah01760|mutex.*(failed|create)|semaphore.*(enospc|capacity)/)return "IPC/mutex pressure"
       if(x ~ /filesystem >=|inode usage|no space/)return "storage pressure"
       if(x ~ /http 5[0-9][0-9]|server error/)return "HTTP 5xx"
       if(x ~ /tls failure|ssl handshake|certificate.*(failed|error)/)return "TLS"
@@ -2856,6 +2861,7 @@ paste_prepare() {
       if(h ~ /TRAFFIC/)return 11
       if(h ~ /WEB STACK/)return 9
       if(h ~ /SERVICES \/ AUTOSTART/)return 7
+      if(h ~ /IPC \/ KERNEL RESOURCE LIMITS/)return 6
       if(h ~ /WEB \/ PHP \/ DB ERROR|BOOT HISTORY/)return 5
       if(h ~ /CHANGE EVIDENCE|STORAGE|PHP POOLS|CPU \/ MEMORY|DATABASES/)return 3
       if(h ~ /DISK|DOMAINS|LOCAL PORTS/)return 2
