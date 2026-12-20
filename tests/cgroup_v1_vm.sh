@@ -78,11 +78,12 @@ GUEST
 chmod +x "$root/init"
 sudo mknod "$root/dev/console" c 5 1
 sudo mknod "$root/dev/null" c 1 3
-kernel="/boot/vmlinuz-$(uname -r)"
-if ! sudo test -f "$kernel"; then
+kernel="${AUDIT_V1_KERNEL:-/boot/vmlinuz-$(uname -r)}"
+if [ -z "${AUDIT_V1_KERNEL:-}" ] && ! sudo test -f "$kernel"; then
   kernel=$(sudo find /boot -maxdepth 1 -name 'vmlinuz-*' -type f | sort | tail -n 1)
 fi
 test -n "$kernel"
+sudo test -f "$kernel"
 sudo cp "$kernel" "$work/kernel"
 sudo chmod 644 "$work/kernel"
 (cd "$root"; sudo find . -print0 | sudo cpio --null -o -H newc 2>/dev/null) | gzip > "$work/initrd"
