@@ -1691,23 +1691,66 @@ audit_access_sample() {
 # cgroup v2: report this process's visible cgroup, not the host totals.
 # Ancestor limits may be tighter; do not infer availability from an unknown
 # mount or a v1 hierarchy. memory working set is an approximation.
+# Find controller paths from mountinfo + /proc/self/cgroup, including
+# non-root mount roots and combined cpu,cpuacct mounts. Never source files.
+audit_cgroup_path() {
+  local controller="$1" cgfile="$2" mounts="$3"
+  awk -F: -v c="$controller" '
+    FNR==NR {
+      if(c=="v2"&&$1=="0"&&$2==""){rel=$3;found=1}
+      else {n=split($2,a,",");for(i=1;i<=n;i++)if(a[i]==c){rel=$3;found=1}}
+      next
+    }
+    found {
+      n=split($0,a," ");sep=0;for(i=7;i<=n;i++)if(a[i]=="-"){sep=i;break}
+      if(!sep)next
+      if(c=="v2"){if(a[sep+1]!="cgroup2")next}
+      else {if(a[sep+1]!="cgroup")next;ok=0;m=split(a[sep+3],opts,",");for(i=1;i<=m;i++)if(opts[i]==c)ok=1;if(!ok)next}
+      root=a[4];mp=a[5]
+      # Paths with escapes are deliberately not interpreted.
+      if(root~/\\|(^|\/)\.\.(\/|$)/||mp~/\\|(^|\/)\.\.(\/|$)/||rel~/\\|(^|\/)\.\.(\/|$)/||rel!~/^\//||mp!~/^\//)next
+      if(root=="/")suffix=rel
+      else if(rel==root)suffix="/"
+      else if(index(rel,root "/")==1)suffix=substr(rel,length(root)+1)
+      else if(rel=="/")suffix="/" # cgroup namespace mounted at its own root
+      else next
+      sub(/\/$/,"",mp);if(suffix=="/")suffix=""
+      print mp suffix;exit
+    }' "$cgfile" "$mounts"
+}
 audit_cgroup_snapshot() {
-  local rel dir
-  rel=$(awk -F: '$1=="0"&&$2==""{print $3;exit}' /proc/self/cgroup 2>/dev/null)
-  [[ "$rel" == /* && "$rel" != *..* ]] || return 0
-  dir="/sys/fs/cgroup$rel"
-  [ -r "$dir/cgroup.controllers" ] || return 0
-  awk -v d="$dir" '
-    function first(file, x){if((getline x < file)>0){close(file);return x}close(file);return "-"}
-    function metric(file,key, x,a){while((getline x < file)>0){split(x,a," ");if(a[1]==key){close(file);return a[2]}}close(file);return "-"}
-    BEGIN {
-      split(first(d "/cpu.max"),cpu," ");q=cpu[1];p=cpu[2]
-      split(first("/proc/uptime"),t," ")
-      u=metric(d "/cpu.stat","usage_usec");th=metric(d "/cpu.stat","nr_throttled")
-      mc=first(d "/memory.current");ml=first(d "/memory.max");cache=metric(d "/memory.stat","inactive_file")
-      pc=first(d "/pids.current");pl=first(d "/pids.max")
-      if(q!="max"&&q~/^[0-9]+$/&&p+0>0 || ml~/^[0-9]+$/ || pl~/^[0-9]+$/)
-        printf "CGROUP_SAMPLE time=%s quota=%s period=%s usage_usec=%s throttled=%s memory_current=%s memory_max=%s inactive_file=%s pids_current=%s pids_max=%s\n",t[1],q,p,u,th,mc,ml,cache,pc,pl
+  local cgfile="${1:-/proc/self/cgroup}" mounts="${2:-/proc/self/mountinfo}"
+  local dir cpu acct mem pids version
+  dir=$(audit_cgroup_path v2 "$cgfile" "$mounts")
+  if [ -n "$dir" ] && [ -r "$dir/cgroup.controllers" ]; then
+    version=2;cpu="$dir";acct="$dir";mem="$dir";pids="$dir"
+  else
+    version=1
+    cpu=$(audit_cgroup_path cpu "$cgfile" "$mounts")
+    acct=$(audit_cgroup_path cpuacct "$cgfile" "$mounts")
+    mem=$(audit_cgroup_path memory "$cgfile" "$mounts")
+    pids=$(audit_cgroup_path pids "$cgfile" "$mounts")
+  fi
+  awk -v ver="$version" -v cd="$cpu" -v ad="$acct" -v md="$mem" -v pd="$pids" '
+    function first(dir,file, x,path){if(dir=="")return "-";path=dir "/" file;if((getline x < path)>0){close(path);return x}close(path);return "-"}
+    function metric(dir,file,key, x,a,path){if(dir=="")return "-";path=dir "/" file;while((getline x < path)>0){split(x,a," ");if(a[1]==key){close(path);return a[2]}}close(path);return "-"}
+    function num(x){return x~/^[0-9]+([.][0-9]+)?$/}
+    BEGIN{
+      split(first("/proc","uptime"),t," ")
+      if(ver==2){
+        split(first(cd,"cpu.max"),cpu," ");q=cpu[1];p=cpu[2];u=metric(ad,"cpu.stat","usage_usec")
+        mc=first(md,"memory.current");ml=first(md,"memory.max");cache=metric(md,"memory.stat","inactive_file")
+        oom=metric(md,"memory.events","oom");kill=metric(md,"memory.events","oom_kill");fail=metric(md,"memory.events","max")
+      }else{
+        q=first(cd,"cpu.cfs_quota_us");p=first(cd,"cpu.cfs_period_us");u=first(ad,"cpuacct.usage");if(num(u))u=sprintf("%.0f",u/1000)
+        if(q=="-1")q="max"
+        mc=first(md,"memory.usage_in_bytes");ml=first(md,"memory.limit_in_bytes");if(num(ml)&&ml>=1152921504606846976)ml="max"
+        cache=metric(md,"memory.stat","total_inactive_file");if(!num(cache))cache=metric(md,"memory.stat","inactive_file")
+        oom="-";kill=metric(md,"memory.oom_control","oom_kill");fail=first(md,"memory.failcnt")
+      }
+      th=metric(cd,"cpu.stat","nr_throttled");pc=first(pd,"pids.current");pl=first(pd,"pids.max")
+      if(num(q)&&q>0&&num(p)&&p>0||num(ml)||num(pl)||num(kill)&&kill>0||num(fail)&&fail>0)
+        printf "CGROUP_SAMPLE time=%s quota=%s period=%s usage_usec=%s throttled=%s memory_current=%s memory_max=%s inactive_file=%s pids_current=%s pids_max=%s version=%s oom=%s oom_kill=%s memory_limit_events=%s\n",t[1],q,p,u,th,mc,ml,cache,pc,pl,ver,oom,kill,fail
     }'
 }
 audit_cgroup_summary() {
@@ -1716,8 +1759,8 @@ audit_cgroup_summary() {
     function num(x){return x~/^[0-9]+([.][0-9]+)?$/}
     /^CGROUP_SAMPLE /{
       t=val("time");q=val("quota");p=val("period");u=val("usage_usec");th=val("throttled")
-      m=val("memory_current");ml=val("memory_max");c=val("inactive_file");pc=val("pids_current");pl=val("pids_max")
-      if(++n==1){bt=t;bu=u;bq=q;bp=p;bth=th}
+      m=val("memory_current");ml=val("memory_max");c=val("inactive_file");pc=val("pids_current");pl=val("pids_max");ver=val("version");kill=val("oom_kill");oom=val("oom");fail=val("memory_limit_events")
+      if(++n==1){bt=t;bu=u;bq=q;bp=p;bth=th;bkill=kill}
     }
     END{
       if(!n)exit
@@ -1727,7 +1770,8 @@ audit_cgroup_summary() {
       if(n>=2&&num(th)&&num(bth)&&th>=bth)delta=sprintf("%.0f",th-bth)
       if(num(m)&&num(ml)&&ml>0&&num(c))mem=sprintf("%.1f",100*(m>c?m-c:0)/ml)
       if(num(pc)&&num(pl)&&pl>0)pid=sprintf("%.1f",100*pc/pl)
-      printf "LIVE_CGROUP cpu_quota_pct=%s mem_working_pct=%s pids_pct=%s throttle_events_delta=%s (visible cgroup v2; memory working set approx; ancestor limits may differ)\n",cpu,mem,pid,delta
+      kd="unknown";if(n>=2&&num(kill)&&num(bkill)&&kill>=bkill)kd=sprintf("%.0f",kill-bkill)
+      printf "LIVE_CGROUP cpu_quota_pct=%s mem_working_pct=%s pids_pct=%s throttle_events_delta=%s version=%s oom_kill_total=%s oom_kill_delta=%s oom_total=%s memory_limit_events=%s (visible cgroup; memory working set approx; counters lifetime; ancestor limits may differ)\n",cpu,mem,pid,delta,ver==""?"unknown":ver,num(kill)?kill:"unknown",kd,num(oom)?oom:"unknown",num(fail)?fail:"unknown"
     }'
 }
 audit_runtime_pressure() {
@@ -1770,6 +1814,8 @@ audit_runtime_pressure() {
         printf '%s\n' "$snapshot" | awk -F '\t' 'NF==4 && $4~/^[0-9]+$/ {printf "DB_ACTIVITY db=%s command=%s state=%s count=%d\n",$1,$2,$3,$4}'
       else echo "DB_ACTIVITY no other sessions visible"; fi
       echo "DB_ACTIVITY snapshot only; visibility depends on SQL privileges; top 20 groups."
+      snapshot=$(audit_cmd "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SHOW GLOBAL STATUS LIKE 'Innodb_row_lock_current_waits'" 2>/dev/null) || snapshot=""
+      printf '%s\n' "$snapshot" | awk '$1=="Innodb_row_lock_current_waits"&&$2~/^[0-9]+$/{print "DB_LOCK_CURRENT " $2}'
     else echo "DB_ACTIVITY unavailable (local socket/auth/SQL failure; no retry)"; fi
   fi
 }
@@ -2233,11 +2279,12 @@ audit_incident_plan() {
       if($2~/^(ssh|sshd)\./)add("ssh","SSH service failure")
       add("history","service failure or restart loop")
     }
-    sec ~ /LIVE LOAD/ && /^LIVE_CGROUP / {if(val("cpu_quota_pct")+0>=80||val("mem_working_pct")+0>=85||val("pids_pct")+0>=80){add("resources","visible cgroup CPU/memory/PID pressure");add("history","compare pressure with retained history")}}
+    sec ~ /LIVE LOAD/ && /^LIVE_CGROUP / {if(val("cpu_quota_pct")+0>=80||val("mem_working_pct")+0>=85||val("pids_pct")+0>=80){add("resources","visible cgroup CPU/memory/PID pressure");add("history","compare pressure with retained history")}if(val("oom_kill_total")+0>0){add("resources","cgroup OOM kill counter");add("history","cgroup OOM history")}}
     sec ~ /LIVE LOAD/ && /^LIVE_CPU /{
       if(val("busy_avg")+0>=80||val("iowait_avg")+0>=15||val("steal_avg")+0>=10||val("blocked_avg")+0>=1){add("resources","CPU, IO or steal pressure");add("history","compare pressure with retained history")}
     }
-    sec ~ /LIVE LOAD/ && /^DB_ACTIVITY db=/ && tolower($0)~/lock|waiting for|metadata lock/ {add("database","database wait/lock snapshot");add("history","compare waits with historical workload")}
+    sec ~ /LIVE LOAD/ && /^DB_ACTIVITY db=/ && $0!~/command=Sleep / && tolower($0)~/state=.*(lock|waiting for)/ {add("database","database wait/lock snapshot");add("history","compare waits with historical workload")}
+    sec ~ /LIVE LOAD/ && /^DB_LOCK_CURRENT [0-9]+$/ && $2+0>0 {add("database","current InnoDB row lock waits");add("history","compare waits with historical workload")}
     sec ~ /LIVE LOAD/ && /total.*used.*free.*available/{mem_header=1}
     sec ~ /LIVE LOAD/ && /^Mem:/ && mem_header && NF>=7 && $2>0 && $NF~/^[0-9]+$/ && 100*$NF/$2<10 {add("resources","low available memory");add("history","compare memory pressure with history")}
     sec ~ /WEB STACK/ && /^SITE RESULT / && $0~/=(50[234]|500|503|000|NO_LISTENER|ORIGIN_UNKNOWN)([\/ ]|$)|CONNECT_FAILURE|TIMEOUT/ {add("web","site or origin response failure")}
@@ -2313,8 +2360,19 @@ audit_adapt_module() {
       if [ -n "$bin" ]; then
         audit_adapt_cmd db_status "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Threads_running','Max_used_connections','Aborted_connects','Innodb_row_lock_current_waits','Innodb_row_lock_waits','Innodb_row_lock_time','Slow_queries','Uptime')"
         audit_adapt_cmd db_limits "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('max_connections','innodb_lock_wait_timeout','wait_timeout')"
-        audit_adapt_cmd db_waits_legacy "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SELECT COUNT(*) AS lock_waits FROM information_schema.INNODB_LOCK_WAITS"
-        audit_adapt_cmd db_waits_modern "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SELECT COUNT(*) AS lock_waits FROM performance_schema.data_lock_waits"
+        # Select only an advertised fixed table; do not query both versions.
+        audit_adapt_cmd db_waits_discovery "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SELECT CONCAT(LOWER(TABLE_SCHEMA),'.',LOWER(TABLE_NAME)) FROM information_schema.TABLES WHERE (TABLE_SCHEMA='information_schema' AND TABLE_NAME='INNODB_LOCK_WAITS') OR (TABLE_SCHEMA='performance_schema' AND TABLE_NAME='data_lock_waits')"
+        # Capture discovery in a separate bounded read, no arbitrary SQL.
+        local tables=""
+        if ((AUDIT_ADAPT_DEADLINE-SECONDS>2 && AUDIT_ADAPT_COUNT<AUDIT_ADAPT_MAX_COMMANDS)) && has timeout; then
+          ((AUDIT_ADAPT_COUNT+=1))
+          tables=$(timeout -k 1s 2s "$bin" --protocol=socket --connect-timeout=2 --batch --skip-column-names -e "SELECT CONCAT(LOWER(TABLE_SCHEMA),'.',LOWER(TABLE_NAME)) FROM information_schema.TABLES WHERE (TABLE_SCHEMA='information_schema' AND TABLE_NAME='INNODB_LOCK_WAITS') OR (TABLE_SCHEMA='performance_schema' AND TABLE_NAME='data_lock_waits')" 2>/dev/null) || tables=""
+        fi
+        if grep -Fqx information_schema.innodb_lock_waits <<< "$tables"; then
+          audit_adapt_cmd db_waits_legacy "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SELECT COUNT(*) AS lock_waits FROM information_schema.INNODB_LOCK_WAITS"
+        elif grep -Fqx performance_schema.data_lock_waits <<< "$tables"; then
+          audit_adapt_cmd db_waits_modern "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SELECT COUNT(*) AS lock_waits FROM performance_schema.data_lock_waits"
+        else echo "ADAPT_CHECK id=db_waits status=SKIPPED reason=table_unavailable_or_budget"; fi
         echo "ADAPT_NOTE db lock-wait table availability depends on DB version/privileges; cumulative counters are not current rates."
       else echo "ADAPT_CHECK id=db_status status=SKIPPED reason=missing_client"; fi
       ;;
@@ -2527,11 +2585,12 @@ audit_incident_summary() {
     sec ~ /SERVICES \/ AUTOSTART/ && /^SERVICE_FINDING /{services++;if($2~/^(httpd|apache2)\./)apache_bad=1}
     sec ~ /WEB STACK/ && /^SITE RESULT /{sites++;if($0~/=(5[0-9][0-9]|000|NO_LISTENER|ORIGIN_UNKNOWN)([\/ ]|$)|FAILURE|TIMEOUT/) {badsite++;if(badsite<=5)site[badsite]=$0};if($0~/NOT_CHECKED/)site_skip++}
     sec ~ /WEB STACK/ && /=> NO MATCHING LISTENER|=> NO UNIX SOCKET|=> SOCKET EXISTS BUT NOT LISTENING/ {backends++}
-    sec ~ /LIVE LOAD/ && /^LIVE_CGROUP / {cg=$0;if(val("cpu_quota_pct")+0>=80||val("mem_working_pct")+0>=85||val("pids_pct")+0>=80)cg_pressure=1}
+    sec ~ /LIVE LOAD/ && /^LIVE_CGROUP / {cg=$0;if(val("cpu_quota_pct")+0>=80||val("mem_working_pct")+0>=85||val("pids_pct")+0>=80)cg_pressure=1;cg_oom=val("oom_kill_total")+0;cg_oom_delta=val("oom_kill_delta")+0}
     sec ~ /LIVE LOAD/ && /^LIVE_CPU / && val("samples")+0>0 {cpu=val("busy_avg")+0;io=val("iowait_avg")+0;steal=val("steal_avg")+0;blocked=val("blocked_avg")+0;cpu_seen=1;cpu_line=$0}
     sec ~ /LIVE LOAD/ && /total.*used.*free.*available/{mem_header=1}
     sec ~ /LIVE LOAD/ && /^Mem:/ && mem_header && NF>=7 && $2>0 && $NF~/^[0-9]+$/ {mem_seen=1;mem_pct=100*$NF/$2;mem_line=$0}
-    sec ~ /LIVE LOAD/ && /^DB_ACTIVITY db=/ && tolower($0)~/lock|waiting for|metadata lock/ {dbwait++;if(dbwait<=3)db[dbwait]=$0}
+    sec ~ /LIVE LOAD/ && /^DB_ACTIVITY db=/ && $0!~/command=Sleep / && tolower($0)~/state=.*(lock|waiting for)/ {dbwait++;if(dbwait<=3)db[dbwait]=$0}
+    sec ~ /LIVE LOAD/ && /^DB_LOCK_CURRENT [0-9]+$/ {db_primary=$2}
     sec ~ /STORAGE \/ MEMORY|DISK \/ INODES/ && /^\[!\] (filesystem|inode usage)/ {disk++;if(disk<=3)dl[disk]=$0}
     sec ~ /IPC \/ KERNEL/ && /^KERNEL_FINDING / {kernel++;if(kernel<=3)kl[kernel]=$0}
     sec ~ /CONTROL PANEL/ && /^PANEL / && $0~/\[TIMEOUT\]|\[CONNECT FAILURE\]|\[TLS FAILURE\]|HTTP 5[0-9][0-9]/ {panel++}
@@ -2573,11 +2632,12 @@ audit_incident_summary() {
       if(services){finding("service_state","HIGH","observed","Service failure/restart loop detected");evidence("service_state","SERVICES","findings=" services)}
       if(backends||badsite){finding("web_health","HIGH","observed","Site/upstream checks require attention; root cause not established");evidence("web_health","WEB","bad site rows=" badsite+0 " missing upstream rows=" backends+0);for(i=1;i<=badsite&&i<=5;i++)evidence("web_health","WEB",site[i]);missing("web_health","Check vhost mapping, backend response, and current application errors")}
       if(cpu_seen&&(cpu>=80||io>=15||steal>=10||blocked>=1)){finding("runtime_pressure","WARNING","observed","Short CPU/IO sample exceeds heuristic threshold");evidence("runtime_pressure","LIVE",cpu_line);missing("runtime_pressure","Compare repeated samples, process metrics and historical workload")}
+      if(cg_oom){finding("cgroup_oom",cg_oom_delta>0?"CRITICAL":"WARNING",cg_oom_delta>0?"observed":"historical","OOM kills recorded in visible cgroup; lifetime counter is not incident timestamp");evidence("cgroup_oom","LIVE",cg);missing("cgroup_oom","Identify killed process and timing; no automatic SWAP changes")}
       if(cg_pressure){finding("cgroup_pressure","WARNING","observed","Visible cgroup CPU quota, memory working set or PID utilization exceeds threshold");evidence("cgroup_pressure","LIVE",cg);missing("cgroup_pressure","Compare repeated samples and ancestor limits; host totals alone do not describe VPS limits")}
       if(mem_seen&&mem_pct<10){finding("memory_pressure","WARNING","observed","Available memory below 10 percent in primary sample");evidence("memory_pressure","LIVE",mem_line);missing("memory_pressure","Compare memory pressure over time and cgroup/service limits; no automatic SWAP changes")}
-      if(dbwait||db_now+0>0||lock_rows>0){finding("database_waits","WARNING","hypothesis","Database wait states/lock rows observed; not proof of cause of site failure");for(i=1;i<=dbwait&&i<=3;i++)evidence("database_waits","LIVE",db[i]);if(db_now!="")evidence("database_waits","ADAPTIVE","current InnoDB row lock waits=" db_now);if(lock_seen)evidence("database_waits","ADAPTIVE","lock wait table rows=" lock_rows+0);missing("database_waits","Correlate current lock counts with affected application and timing")}
+      if(dbwait||db_primary+0>0||db_now+0>0||lock_rows>0){finding("database_waits","WARNING","hypothesis","Database wait states/lock rows observed; not proof of cause of site failure");for(i=1;i<=dbwait&&i<=3;i++)evidence("database_waits","LIVE",db[i]);if(db_primary!="")evidence("database_waits","LIVE","current InnoDB row lock waits=" db_primary);if(db_now!="")evidence("database_waits","ADAPTIVE","current InnoDB row lock waits=" db_now);if(lock_seen)evidence("database_waits","ADAPTIVE","lock wait table rows=" lock_rows+0);missing("database_waits","Correlate current lock counts with affected application and timing")}
       if(worker_samples){finding("web_worker_capacity","WARNING","historical","Worker-capacity signals in bounded web logs");evidence("web_worker_capacity","ADAPTIVE","sampled lines=" worker_samples);missing("web_worker_capacity","Current pool/worker counts and timestamps needed to attribute outage")}
-      if((badsite||backends)&&(dbwait||db_now+0>0||lock_rows>0))print "DIAG_LINK web_health -> database_waits: co-observed; dependency and event timing must be established before attributing the site failure"
+      if((badsite||backends)&&(dbwait||db_primary+0>0||db_now+0>0||lock_rows>0))print "DIAG_LINK web_health -> database_waits: co-observed; dependency and event timing must be established before attributing the site failure"
       if(db_error_samples)print "DIAG_EVIDENCE id=database_waits source=ADAPTIVE: sampled web DB error lines=" db_error_samples " (may be historical)"
       if(repeat_cpu!="")evidence("runtime_sample","ADAPTIVE",repeat_cpu)
       if(net_count){finding("network_counters","INFO","observed","Kernel TCP/IP error or retransmit counters increased during short sample");for(i=1;i<=net_count&&i<=5;i++)evidence("network_counters","ADAPTIVE",net[i]);missing("network_counters","Compare rates, interface counters and external endpoint measurements before attributing packet loss")}
@@ -2618,7 +2678,7 @@ audit_quick_primary() {
 
 main_audit() {
 audit_detect
-echo "SERVER AUDIT REPORT v4.0.0-beta.2"
+echo "SERVER AUDIT REPORT v4.0.0-beta.3"
 echo "Bash: $BASH_VERSION (mode=$AUDIT_BASH_MODE)"
 echo "HTTP client pinning: $AUDIT_CURL_MODE"
 echo "History: last $AUDIT_HISTORY_DAYS days, current and previous retained boot; target: ${AUDIT_DOMAIN:-auto}; path: ${AUDIT_PATH:-auto}"
@@ -3507,7 +3567,7 @@ paste_prepare() {
           if(t ~ /^--- /)flush_traffic()
         }
       }
-      if(t ~ /^(LIVE_CPU|LIVE_CGROUP|CGROUP_SAMPLE|LOAD_SNAPSHOT|DB_ACTIVITY|IPC_SEM|IPC_FINDING|IPC_LOG|KERNEL_LIMIT|KERNEL_FINDING) /){add(t,10);next}
+      if(t ~ /^(LIVE_CPU|LIVE_CGROUP|CGROUP_SAMPLE|LOAD_SNAPSHOT|DB_ACTIVITY|DB_LOCK_CURRENT|IPC_SEM|IPC_FINDING|IPC_LOG|KERNEL_LIMIT|KERNEL_FINDING) /){add(t,10);next}
       if(t ~ /^DIAG_(FINDING|EVIDENCE|MISSING|COVERAGE|POLICY|NOTE|LINK) /){add(t,10);next}
       if(t ~ /^ADAPT_(PLAN|MODULE|CHECK|TOTAL|POLICY|FACT|TRIGGER) /){add(t,9);next}
       if(t ~ /^ADAPT_COMMAND /){add(t,7);next}
