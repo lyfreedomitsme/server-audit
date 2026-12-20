@@ -293,7 +293,8 @@ with open(sys.argv[1], "r", encoding="utf-8", errors="surrogateescape") as sourc
         if not skip:
             # Preserve original line ending; patterns should not swallow it.
             text = line.rstrip("\r\n")
-            target.write(redact(text) + line[len(text):])
+            text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text)
+            target.write(redact(text) + line[len(line.rstrip("\r\n")):])
 PYTHON_SECRET_FILTER
 )
 
@@ -308,7 +309,7 @@ redact_file_mask_only() {
   local bare="[^[:space:],;}\"'<>]+"
   # Strip private-key blocks first; a log can embed the entire PEM on one line.
   # Keep diagnostic lines outside the block and do not depend on Python.
-  awk '
+  LC_ALL=C tr '\000-\010\013-\037\177' ' ' < "$src" | awk '
     /-----BEGIN [A-Za-z0-9 -]*PRIVATE KEY-----/ {
       print "[REDACTED PRIVATE KEY BLOCK]"
       skip=($0 !~ /-----END [A-Za-z0-9 -]*PRIVATE KEY-----/)
@@ -317,7 +318,7 @@ redact_file_mask_only() {
     /-----END [A-Za-z0-9 -]*PRIVATE KEY-----/ {skip=0; next}
     skip {next}
     {print}
-  ' "$src" | sed -E \
+  ' | sed -E \
     -e "s/${prefix}${dq}/\\1\"[REDACTED]\"/gI" \
     -e "s/${prefix}${sq}/\\1'[REDACTED]'/gI" \
     -e "s/${prefix}${bare}/\\1[REDACTED]/gI" \
@@ -345,7 +346,7 @@ redact_file_mask_only() {
 # Only read state/config metadata. No restarts, enable/disable, installs, tuning,
 # cache removal, or SWAP changes. Never evaluate a string taken from a config.
 audit_cmd() {
-  if has timeout; then timeout -k 2s "${AUDIT_TIMEOUT}s" "$@"; else "$@"; fi
+  if has timeout; then timeout -k 2s "${AUDIT_TIMEOUT}s" "$@"; else printf "[!] Command skipped: timeout unavailable (%s)\n" "$1" >&2; return 125; fi
 }
 audit_exec() {
   printf '%s' '--- $'; printf ' %q' "$@"; printf ' ---\n'
@@ -2331,7 +2332,7 @@ audit_adapt_cmd() {
   ((AUDIT_ADAPT_COUNT+=1))
   limit=$AUDIT_ADAPT_TIMEOUT; ((limit<remain)) || limit=$((remain-1))
   printf 'ADAPT_COMMAND id=%s:' "$label"; printf ' %q' "$@"; printf '\n'
-  timeout -k 1s "${limit}s" "$@" 2>&1 | awk -v label="$label" 'BEGIN{cap=(label~/^net_counters_/?4096:1000)} NR<=12{print "ADAPT_DATA " substr($0,1,cap);next}{buf[(NR-13)%38]=substr($0,1,cap)} END{if(NR>50)printf "[!] adaptive output capped: %d middle lines omitted\n",NR-50;start=NR-37;if(start<13)start=13;for(i=start;i<=NR;i++)print "ADAPT_DATA " buf[(i-13)%38]}'
+  timeout -k 1s "${limit}s" "$@" </dev/null 2>&1 | awk -v label="$label" 'BEGIN{cap=(label~/^net_counters_/?4096:1000)} NR<=12{print "ADAPT_DATA " substr($0,1,cap);next}{buf[(NR-13)%38]=substr($0,1,cap)} END{if(NR>50)printf "[!] adaptive output capped: %d middle lines omitted\n",NR-50;start=NR-37;if(start<13)start=13;for(i=start;i<=NR;i++)print "ADAPT_DATA " buf[(i-13)%38]}'
   rc=${PIPESTATUS[0]}
   if [ "$rc" = 0 ]; then printf 'ADAPT_CHECK id=%s status=OK\n' "$label"
   elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then printf 'ADAPT_CHECK id=%s status=TIMEOUT exit=%s\n' "$label" "$rc"
@@ -2718,7 +2719,7 @@ audit_quick_primary() {
 
 main_audit() {
 audit_detect
-echo "SERVER AUDIT REPORT v4.0.0-beta.3"
+echo "SERVER AUDIT REPORT v4.0.0-beta.4"
 echo "Bash: $BASH_VERSION (mode=$AUDIT_BASH_MODE)"
 echo "HTTP client pinning: $AUDIT_CURL_MODE"
 echo "History: last $AUDIT_HISTORY_DAYS days, current and previous retained boot; target: ${AUDIT_DOMAIN:-auto}; path: ${AUDIT_PATH:-auto}"
@@ -3338,7 +3339,32 @@ echo "===================================================="
 }
 
 # ---------- Сбор во временный буфер (удаляется при штатном выходе) ----------
-AUDIT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/server-audit.XXXXXXXX") || exit 1
+# Reserve a private spool on a writable filesystem with free blocks/inodes.
+# A full /tmp must not prevent diagnosing full disk/inodes. Runtime tmpfs
+# fallback is bounded by the same collection caps; never use a public filename.
+audit_spool() {
+  local base info blocks inodes dir
+  local -A tried=()
+  for base in "${TMPDIR:-/tmp}" /tmp /run /dev/shm; do
+    [[ "$base" == /* && -d "$base" && -w "$base" ]] || continue
+    [ -z "${tried[$base]+x}" ] || continue; tried[$base]=1
+    if ! has timeout; then return 1; fi
+    info=$(audit_cmd df -Pk -- "$base" 2>/dev/null | awk 'NR==2{print $4}') || continue
+    [[ "$info" =~ ^[0-9]+$ ]] || continue; blocks="$info"
+    info=$(audit_cmd df -Pi -- "$base" 2>/dev/null | awk 'NR==2{print $4}') || continue
+    [[ "$info" =~ ^[0-9]+$ ]] || continue; inodes="$info"
+    ((blocks>=16384 && inodes>=32)) || continue
+    dir=$(mktemp -d -- "$base/server-audit.XXXXXXXX") || continue
+    printf '%s\n' "$dir"; return 0
+  done
+  return 1
+}
+if ! has timeout; then
+  echo "[!] GNU-compatible timeout is required for safe bounded collection; no audit or upload performed." >&2
+  exit 2
+fi
+AUDIT_TMP=$(audit_spool) || { echo "[!] No safe report spool (need 16 MiB and 32 free inodes in TMPDIR, /tmp, /run or /dev/shm); no audit or upload performed." >&2; exit 1; }
+if [ "$(dirname "$AUDIT_TMP")" != "${TMPDIR:-/tmp}" ]; then printf '[!] Report spool fallback: %s\n' "$(dirname "$AUDIT_TMP")" >&3; fi
 RAW="$AUDIT_TMP/raw"
 FINAL="$AUDIT_TMP/final"
 cleanup() { rm -f -- "$RAW" "$FINAL" "$AUDIT_TMP/plan" "$AUDIT_TMP/summary" "$AUDIT_TMP/combined" "$AUDIT_TMP/adapt-module" "$AUDIT_TMP/adapt-facts" "$AUDIT_TMP/paste-delete-status" "$AUDIT_TMP/paste-payload" "$AUDIT_TMP/paste-compact" "$AUDIT_TMP/paste-response" "$AUDIT_TMP/paste-nc-error" "$AUDIT_TMP/paste-received"; rmdir -- "$AUDIT_TMP" 2>/dev/null || true; }
@@ -3364,8 +3390,13 @@ else
 fi
 if audit_incident_summary "$RAW" "$MAIN_RC" > "$AUDIT_TMP/summary"; then
   # Preserve original header, then insert summary and all primary/adaptive data.
-  { head -n 6 "$RAW"; cat "$AUDIT_TMP/summary"; tail -n +7 "$RAW"; } > "$AUDIT_TMP/combined"
-  if [ -s "$AUDIT_TMP/combined" ]; then mv -- "$AUDIT_TMP/combined" "$RAW"; fi
+  if { head -n 6 "$RAW" && cat "$AUDIT_TMP/summary" && tail -n +7 "$RAW"; } > "$AUDIT_TMP/combined" && [ -s "$AUDIT_TMP/combined" ]; then
+    mv -- "$AUDIT_TMP/combined" "$RAW" || echo "[!] Summary insertion failed; primary evidence retained." >&3
+  else
+    echo "[!] Summary insertion failed; primary evidence retained." >&3
+  fi
+else
+  printf '\n[!] Incident summary failed; review primary and adaptive evidence directly.\n' >> "$RAW"
 fi
 # Raw derivatives must not survive while waiting for upload consent.
 rm -f -- "$AUDIT_TMP/plan" "$AUDIT_TMP/summary" "$AUDIT_TMP/combined" "$AUDIT_TMP/adapt-module" "$AUDIT_TMP/adapt-facts"
