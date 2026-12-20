@@ -40,7 +40,7 @@ def audit(label, mode="auto", focus="", domain="", http=False):
         os.killpg(p.pid,signal.SIGKILL);p.communicate();raise
     print(f"INCIDENT_RESULT scenario={label} elapsed_s={time.monotonic()-t:.2f} bytes={len(out.encode())} exit={p.returncode}",flush=True)
     for line in out.splitlines():
-        if line.startswith(("DIAG_","LIVE_CGROUP ","SITE RESULT ","DB_LOCK_CURRENT ","ADAPT_PLAN ","ADAPT_TOTAL ","ADAPT_FACT db_","ADAPT_CHECK ","[!] filesystem","[!] inode usage")):
+        if line.startswith(("DIAG_","LIVE_CGROUP ","SITE RESULT ","DB_LOCK_CURRENT ","ADAPT_PLAN ","ADAPT_TOTAL ","ADAPT_FACT db_","ADAPT_CHECK ","ADAPT_COMMAND id=disk_top:","ADAPT_COMMAND id=inode_top:","[!] filesystem","[!] inode usage")):
             print(line[:800],flush=True)
     assert p.returncode==0,err[-2500:]
     assert "primary_exit=0" in out and "DIAG_COVERAGE " in out
@@ -193,6 +193,9 @@ def storage():
     require(out,"ADAPT_PLAN module=disk")
     assert re.search(r"\[!\] filesystem.*100%.*audit-blocks",out)
     assert re.search(r"\[!\] inode usage.*100%.*audit-inodes",out)
+    assert re.search(r"ADAPT_COMMAND id=disk_top:.* /mnt/audit-blocks(?:\n|$)",out), "block-full mount not selected for scan"
+    assert re.search(r"ADAPT_COMMAND id=inode_top:.* /mnt/audit-inodes(?:\n|$)",out), "inode-full mount not selected for scan"
+    assert not re.search(r"\[!\] (?:filesystem|inode usage).* /proc/acpi(?:\n|$)",out), "masked proc mount incorrectly flagged"
     print("PASS: real ENOSPC for blocks and inodes on dedicated bounded tmpfs",flush=True)
 try:
     {"web":web,"database":database,"oom":oom,"storage":storage}[scenario]()
