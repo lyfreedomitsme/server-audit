@@ -146,7 +146,7 @@ out=$(audit_incident_summary "$tmp/healthy" 2)
 contains "$out" 'primary_exit=2'
 contains "$out" 'DIAG_MISSING coverage'
 AUDIT_MODE=deep
-[ "$(audit_incident_plan "$tmp/healthy" | wc -l)" -eq 9 ] || fail 'deep plan'
+[ "$(audit_incident_plan "$tmp/healthy" | wc -l)" -eq 11 ] || fail 'deep plan'
 AUDIT_MODE=auto
 AUDIT_FOCUS=network,ssh
 plan=$(audit_incident_plan "$tmp/healthy")
@@ -272,3 +272,36 @@ echo "PASS: v1 controller fixtures, OOM semantics, HTTP-only and DB false-positi
   contains "$out" 'status=ERROR exit=42'
 )
 echo 'PASS: missing timeout, missing tool, failing command and stdin isolation'
+
+
+# Installed Docker and a healthy package manager are not faults.
+AUDIT_MODE=auto
+AUDIT_FOCUS=
+cat > "$tmp/pkg-docker-ok" <<'FIXTURE'
+## INCIDENT — PACKAGE MANAGER / INTERRUPTED UPDATES
+PACKAGE_STATE check=dpkg status=ok
+PACKAGE_STATE check=apt status=ok
+## DOCKER
+DOCKER_STATE check=local_api status=ok
+DOCKER_PROBLEMS count=0
+FIXTURE
+[ -z "$(audit_incident_plan "$tmp/pkg-docker-ok")" ] || fail 'healthy package/Docker state triggered adaptive diagnostics'
+absent "$(audit_incident_summary "$tmp/pkg-docker-ok" 0)" 'DIAG_FINDING'
+AUDIT_FOCUS=packages,docker
+plan=$(audit_incident_plan "$tmp/pkg-docker-ok")
+contains "$plan" $'packages\t'
+contains "$plan" $'docker\t'
+AUDIT_FOCUS=
+sed 's/check=apt status=ok/check=apt status=needs_review/;s/DOCKER_PROBLEMS count=0/DOCKER_PROBLEMS count=2/' "$tmp/pkg-docker-ok" > "$tmp/pkg-docker-fail"
+plan=$(audit_incident_plan "$tmp/pkg-docker-fail")
+contains "$plan" $'packages\t'
+contains "$plan" $'docker\t'
+out=$(audit_incident_summary "$tmp/pkg-docker-fail" 0)
+contains "$out" 'id=package_manager severity=WARNING'
+contains "$out" 'id=docker_health severity=WARNING'
+sed 's/check=apt status=ok/check=apt status=unavailable/;s/check=local_api status=ok/check=local_api status=unavailable/' "$tmp/pkg-docker-ok" > "$tmp/pkg-docker-unknown"
+out=$(audit_incident_summary "$tmp/pkg-docker-unknown" 0)
+absent "$out" 'DIAG_FINDING'
+contains "$out" 'DIAG_MISSING packages'
+contains "$out" 'DIAG_MISSING docker'
+echo 'PASS: healthy, failed, unavailable and explicit package/Docker diagnosis'
