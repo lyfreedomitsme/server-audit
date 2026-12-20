@@ -35,7 +35,7 @@ def audit(label, mode, focus="", budget="20", cap="18"):
     env = dict(os.environ, PASTE="0", SKIP_NET="1", SKIP_HTTP="1",
                AUDIT_MODE=mode, AUDIT_FOCUS=focus, AUDIT_ADAPT_BUDGET=budget,
                AUDIT_ADAPT_MAX_COMMANDS=cap, AUDIT_TIMEOUT="4", AUDIT_PACKAGE_TIMEOUT="5",
-               AUDIT_ADAPT_TIMEOUT="4", AUDIT_REPORT_LINES="0")
+               AUDIT_ADAPT_TIMEOUT="8", AUDIT_REPORT_LINES="0")
     # Primary vmstat needs >4s: allow collection with contention.
     env["AUDIT_TIMEOUT"] = "9"
     start=time.monotonic()
@@ -72,17 +72,18 @@ def audit(label, mode, focus="", budget="20", cap="18"):
 try:
     baseline,_=audit("idle_quick","quick")
     assert "LIVE_CGROUP " in baseline, "cgroup data missing"
+    idle_auto,idle_elapsed=audit("idle_auto","auto","disk,network","22","20")
     with tempfile.TemporaryDirectory(prefix="server-audit-load-") as work:
         # Fixed CPU workers, fixed memory, fixed file footprint, small process count.
         for _ in range(2):
-            spawn("import time\nend=time.monotonic()+150\nwhile time.monotonic()<end: pass")
-        spawn("import time\nb=bytearray(160*1024*1024)\nfor i in range(0,len(b),4096): b[i]=1\ntime.sleep(150)")
-        spawn("import os,sys,time\np=sys.argv[1]\nblock=b'x'*(1024*1024)\nend=time.monotonic()+150\nwhile time.monotonic()<end:\n with open(p,'wb') as f:\n  for i in range(16): f.write(block)\n  f.flush(); os.fsync(f.fileno())\n time.sleep(.15)",pathlib.Path(work)/"io.bin")
+            spawn("import time\nend=time.monotonic()+300\nwhile time.monotonic()<end: pass")
+        spawn("import time\nb=bytearray(160*1024*1024)\nfor i in range(0,len(b),4096): b[i]=1\ntime.sleep(300)")
+        spawn("import os,sys,time\np=sys.argv[1]\nblock=b'x'*(1024*1024)\nend=time.monotonic()+300\nwhile time.monotonic()<end:\n with open(p,'wb') as f:\n  for i in range(16): f.write(block)\n  f.flush(); os.fsync(f.fileno())\n time.sleep(.15)",pathlib.Path(work)/"io.bin")
         for _ in range(12):
-            spawn("import time; time.sleep(150)")
+            spawn("import time; time.sleep(300)")
         time.sleep(1)
         assert all(w.poll() is None for w in workers), "stress worker exited before audit"
-        loaded,_=audit("mixed_auto","auto","disk,network","22","20")
+        loaded,loaded_elapsed=audit("mixed_auto","auto","disk,network","22","20")
         match=re.search(r"LIVE_CGROUP cpu_quota_pct=([0-9.]+)",loaded)
         assert match and float(match[1])>=80, "failed to detect CPU quota saturation"
         assert "DIAG_FINDING id=cgroup_pressure" in loaded
@@ -90,9 +91,11 @@ try:
         assert "ADAPT_PLAN module=disk" in loaded
         assert "ADAPT_PLAN module=network" in loaded
         assert all(w.poll() is None for w in workers), "stress did not last through audit"
+        print(f"LOAD_COMPARISON same_profile_idle_s={idle_elapsed:.2f} loaded_s={loaded_elapsed:.2f} wall_ratio={loaded_elapsed/max(idle_elapsed,.001):.2f}",flush=True)
         budget,_=audit("mixed_tight_budget","auto","ipc,resources,disk,network","3","2")
         assert "reason=budget" in budget, "budget skip not surfaced"
         assert "DIAG_MISSING coverage" in budget, "incomplete coverage not surfaced"
+        assert all(w.poll() is None for w in workers), "stress did not last through tight-budget audit"
     print("PASS: real CPU/memory/IO/process load, cgroup detection, complete report, adaptive budget")
 finally:
     cleanup()
