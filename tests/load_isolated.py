@@ -57,7 +57,7 @@ def audit(label, mode, focus="", budget="20", cap="18"):
         if line.startswith(("LIVE_CGROUP ", "LIVE_CPU ", "DIAG_COVERAGE ", "ADAPT_TOTAL ", "ADAPT_PLAN ", "DIAG_FINDING ", "ADAPT_CHECK id=engine ")):
             print(line[:700],flush=True)
     assert proc.returncode==0, err[-3000:]
-    assert "SERVER AUDIT REPORT v4.0.0-beta.4" in out
+    assert "SERVER AUDIT REPORT v4.0.0-beta.5" in out
     assert "DIAG_COVERAGE " in out and "primary_exit=0" in out
     assert "REPORT TRUNCATED" not in out
     assert not re.search(r"unbound variable|syntax error near unexpected token|awk:.*syntax error",out+"\n"+err)
