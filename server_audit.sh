@@ -2422,9 +2422,9 @@ audit_adapt_module() {
         if has apt-cache; then
           audit_adapt_cmd package_docker_candidates bash -c 'apt-cache policy docker.io docker-ce containerd containerd.io | awk "/^[^[:space:]].*:$/ || /^[[:space:]]+(Installed|Candidate):/"'
         fi
-        if has apt-get && has dpkg-query && audit_cmd dpkg-query -W -f='${db:Status-Abbrev}' docker-ce 2>/dev/null | grep -q '^ii'; then
-          audit_adapt_cmd package_docker_no_remove apt-get -s -o Debug::NoLocking=1 --no-remove install docker.io
-          echo "ADAPT_NOTE alternate Docker package simulation only; refusal to remove installed Docker CE is expected, not proof of an installer failure"
+        if has apt-get && has dpkg-query; then
+          audit_adapt_cmd package_docker_simulation bash -c 'if dpkg-query -W -f="\${db:Status-Abbrev}" docker-ce 2>/dev/null | grep -q "^ii"; then apt-get -s -o Debug::NoLocking=1 install docker.io; else echo "Not applicable: Docker CE not installed"; fi'
+          echo "ADAPT_NOTE alternate Docker package simulation only: Remv rows are hypothetical, never executed; not proof of an installer failure"
         fi
         for f in /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log; do
           [ -r "$f" ] && [ -f "$f" ] || continue
