@@ -2287,7 +2287,7 @@ audit_incident_plan() {
     sec ~ /LIVE LOAD/ && /^DB_LOCK_CURRENT [0-9]+$/ && $2+0>0 {add("database","current InnoDB row lock waits");add("history","compare waits with historical workload")}
     sec ~ /LIVE LOAD/ && /total.*used.*free.*available/{mem_header=1}
     sec ~ /LIVE LOAD/ && /^Mem:/ && mem_header && NF>=7 && $2>0 && $NF~/^[0-9]+$/ && 100*$NF/$2<10 {add("resources","low available memory");add("history","compare memory pressure with history")}
-    sec ~ /WEB STACK/ && /^SITE RESULT / && $0~/=(50[234]|500|503|000|NO_LISTENER|ORIGIN_UNKNOWN)([\/ ]|$)|CONNECT_FAILURE|TIMEOUT/ {add("web","site or origin response failure")}
+    sec ~ /WEB STACK/ && /^SITE RESULT / {if($0~/=(5[0-9][0-9]|000|ORIGIN_UNKNOWN)([\/ ]|$)|CONNECT_FAILURE|TIMEOUT/||($0~/http=NO_LISTENER/&&$0~/https=NO_LISTENER/))add("web","site or origin response failure")}
     sec ~ /WEB STACK/ && /=> NO MATCHING LISTENER|=> NO UNIX SOCKET|=> SOCKET EXISTS BUT NOT LISTENING/ {add("web","configured upstream not listening")}
     sec ~ /WEB STACK/ && /^SITE RESULT / && $0~/TLS_FAILURE/ {add("tls","TLS probe failure")}
     sec ~ /CONTROL PANEL/ && /^PANEL / && $0~/\[TIMEOUT\]|\[CONNECT FAILURE\]|HTTP 5[0-9][0-9]/ {add("web","management panel response failure")}
@@ -2298,6 +2298,7 @@ audit_incident_plan() {
     sec ~ /BOOT HISTORY/ && /Out of memory: Killed process|oom-kill|nf_conntrack.*table full/ {if($0~/conntrack/)add("network","historical conntrack saturation");else add("resources","historical OOM signal");add("history","retained kernel error")}
     sec ~ /WEB \/ PHP \/ DB ERROR/ && /^APP_ERROR / && $0~/category=(database_missing_table|database_connection)/ {add("database","sampled application database error")}
     sec ~ /WEB \/ PHP \/ DB ERROR/ && /max_children|server reached MaxRequestWorkers/ {add("web","sampled worker saturation signal");add("resources","sampled worker saturation signal")}
+    sec ~ /WEB \/ PHP \/ DB ERROR/ && /upstream timed out|connect\(\) failed.*upstream|upstream prematurely closed/ {add("web","sampled upstream error")}
     END{
       if(apache&&mutex)add("ipc","Apache failure plus sampled mutex errors")
       if(mode=="deep"){add("ipc","explicit deep mode");add("web","explicit deep mode");add("database","explicit deep mode");add("resources","explicit deep mode");add("disk","explicit deep mode");add("network","explicit deep mode");add("history","explicit deep mode");add("ssh","explicit deep mode");add("tls","explicit deep mode")}
@@ -2350,7 +2351,7 @@ audit_adapt_module() {
         audit_adapt_cmd web_journal journalctl -b -u httpd.service -u apache2.service -u nginx.service --no-pager -n 35 -o short-iso
       fi
       # More precise fixed-path samples; no entire configs or SQL text.
-      for f in /var/log/httpd/error_log /var/log/apache2/error.log /var/log/nginx/error.log /var/log/php-fpm/error.log; do
+      for f in /var/log/httpd/error_log /var/log/apache2/error.log /var/log/nginx/error.log /var/log/php-fpm/error.log /var/log/php*fpm.log /var/log/php/*fpm*.log /www/server/php/*/var/log/php-fpm.log; do
         [ -r "$f" ] && [ -f "$f" ] || continue
         audit_adapt_cmd web_error_sample tail -n 25 "$f"
       done
@@ -2360,13 +2361,14 @@ audit_adapt_module() {
       if [ -n "$bin" ]; then
         audit_adapt_cmd db_status "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Threads_running','Max_used_connections','Aborted_connects','Innodb_row_lock_current_waits','Innodb_row_lock_waits','Innodb_row_lock_time','Slow_queries','Uptime')"
         audit_adapt_cmd db_limits "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('max_connections','innodb_lock_wait_timeout','wait_timeout')"
-        # Select only an advertised fixed table; do not query both versions.
-        audit_adapt_cmd db_waits_discovery "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SELECT CONCAT(LOWER(TABLE_SCHEMA),'.',LOWER(TABLE_NAME)) FROM information_schema.TABLES WHERE (TABLE_SCHEMA='information_schema' AND TABLE_NAME='INNODB_LOCK_WAITS') OR (TABLE_SCHEMA='performance_schema' AND TABLE_NAME='data_lock_waits')"
-        # Capture discovery in a separate bounded read, no arbitrary SQL.
-        local tables=""
+        # Select only an advertised fixed table. Capture a bounded read once.
+        local tables="" discovery=""
+        # This command executes in a subshell, so account for it in the parent.
         if ((AUDIT_ADAPT_DEADLINE-SECONDS>2 && AUDIT_ADAPT_COUNT<AUDIT_ADAPT_MAX_COMMANDS)) && has timeout; then
-          ((AUDIT_ADAPT_COUNT+=1))
-          tables=$(timeout -k 1s 2s "$bin" --protocol=socket --connect-timeout=2 --batch --skip-column-names -e "SELECT CONCAT(LOWER(TABLE_SCHEMA),'.',LOWER(TABLE_NAME)) FROM information_schema.TABLES WHERE (TABLE_SCHEMA='information_schema' AND TABLE_NAME='INNODB_LOCK_WAITS') OR (TABLE_SCHEMA='performance_schema' AND TABLE_NAME='data_lock_waits')" 2>/dev/null) || tables=""
+          discovery=$(audit_adapt_cmd db_waits_discovery "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SELECT CONCAT(LOWER(TABLE_SCHEMA),'.',LOWER(TABLE_NAME)) FROM information_schema.TABLES WHERE (TABLE_SCHEMA='information_schema' AND TABLE_NAME='INNODB_LOCK_WAITS') OR (TABLE_SCHEMA='performance_schema' AND TABLE_NAME='data_lock_waits')")
+          if grep -q '^ADAPT_COMMAND id=db_waits_discovery:' <<< "$discovery"; then ((AUDIT_ADAPT_COUNT+=1)); fi
+          printf '%s\n' "$discovery"
+          if grep -Fqx 'ADAPT_CHECK id=db_waits_discovery status=OK' <<< "$discovery"; then tables=$(sed -n 's/^ADAPT_DATA //p' <<< "$discovery"); fi
         fi
         if grep -Fqx information_schema.innodb_lock_waits <<< "$tables"; then
           audit_adapt_cmd db_waits_legacy "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SELECT COUNT(*) AS lock_waits FROM information_schema.INNODB_LOCK_WAITS"
@@ -2583,7 +2585,7 @@ audit_incident_summary() {
     sec ~ /SERVICES \/ AUTOSTART/ && /^--- [A-Za-z0-9@_.-]+\.service ---$/ {svc=$2;next}
     sec ~ /SERVICES \/ AUTOSTART/ && /^ActiveState=/ && svc~/^(httpd|apache2)\.service$/ {if($0=="ActiveState=active")apache_active=1;else if($0=="ActiveState=failed")apache_bad=1}
     sec ~ /SERVICES \/ AUTOSTART/ && /^SERVICE_FINDING /{services++;if($2~/^(httpd|apache2)\./)apache_bad=1}
-    sec ~ /WEB STACK/ && /^SITE RESULT /{sites++;if($0~/=(5[0-9][0-9]|000|NO_LISTENER|ORIGIN_UNKNOWN)([\/ ]|$)|FAILURE|TIMEOUT/) {badsite++;if(badsite<=5)site[badsite]=$0};if($0~/NOT_CHECKED/)site_skip++}
+    sec ~ /WEB STACK/ && /^SITE RESULT /{sites++;if($0~/=(5[0-9][0-9]|000|ORIGIN_UNKNOWN)([\/ ]|$)|FAILURE|TIMEOUT/||($0~/http=NO_LISTENER/&&$0~/https=NO_LISTENER/)) {badsite++;if(badsite<=5)site[badsite]=$0};if($0~/NOT_CHECKED/)site_skip++}
     sec ~ /WEB STACK/ && /=> NO MATCHING LISTENER|=> NO UNIX SOCKET|=> SOCKET EXISTS BUT NOT LISTENING/ {backends++}
     sec ~ /LIVE LOAD/ && /^LIVE_CGROUP / {cg=$0;if(val("cpu_quota_pct")+0>=80||val("mem_working_pct")+0>=85||val("pids_pct")+0>=80)cg_pressure=1;cg_oom=val("oom_kill_total")+0;cg_oom_delta=val("oom_kill_delta")+0}
     sec ~ /LIVE LOAD/ && /^LIVE_CPU / && val("samples")+0>0 {cpu=val("busy_avg")+0;io=val("iowait_avg")+0;steal=val("steal_avg")+0;blocked=val("blocked_avg")+0;cpu_seen=1;cpu_line=$0}
@@ -2591,7 +2593,7 @@ audit_incident_summary() {
     sec ~ /LIVE LOAD/ && /^Mem:/ && mem_header && NF>=7 && $2>0 && $NF~/^[0-9]+$/ {mem_seen=1;mem_pct=100*$NF/$2;mem_line=$0}
     sec ~ /LIVE LOAD/ && /^DB_ACTIVITY db=/ && $0!~/command=Sleep / && tolower($0)~/state=.*(lock|waiting for)/ {dbwait++;if(dbwait<=3)db[dbwait]=$0}
     sec ~ /LIVE LOAD/ && /^DB_LOCK_CURRENT [0-9]+$/ {db_primary=$2}
-    sec ~ /STORAGE \/ MEMORY|DISK \/ INODES/ && /^\[!\] (filesystem|inode usage)/ {disk++;if(disk<=3)dl[disk]=$0}
+    sec ~ /STORAGE \/ MEMORY|DISK \/ INODES/ && /^\[!\] (filesystem|inode usage)/ {disk++;if($0~/inode usage/)inode++;else blocks++;if(disk<=8)dl[disk]=$0}
     sec ~ /IPC \/ KERNEL/ && /^KERNEL_FINDING / {kernel++;if(kernel<=3)kl[kernel]=$0}
     sec ~ /CONTROL PANEL/ && /^PANEL / && $0~/\[TIMEOUT\]|\[CONNECT FAILURE\]|\[TLS FAILURE\]|HTTP 5[0-9][0-9]/ {panel++}
     sec ~ /BOOT HISTORY/ && /Out of memory: Killed process|oom-kill/ {oom++}
@@ -2641,7 +2643,7 @@ audit_incident_summary() {
       if(db_error_samples)print "DIAG_EVIDENCE id=database_waits source=ADAPTIVE: sampled web DB error lines=" db_error_samples " (may be historical)"
       if(repeat_cpu!="")evidence("runtime_sample","ADAPTIVE",repeat_cpu)
       if(net_count){finding("network_counters","INFO","observed","Kernel TCP/IP error or retransmit counters increased during short sample");for(i=1;i<=net_count&&i<=5;i++)evidence("network_counters","ADAPTIVE",net[i]);missing("network_counters","Compare rates, interface counters and external endpoint measurements before attributing packet loss")}
-      if(disk){finding("storage_pressure","HIGH","observed","Filesystem or inode pressure");for(i=1;i<=disk&&i<=3;i++)evidence("storage_pressure","STORAGE",dl[i])}
+      if(disk){finding("storage_pressure","HIGH","observed","Filesystem or inode pressure");evidence("storage_pressure","STORAGE","block warnings=" blocks+0 " inode warnings=" inode+0);for(i=1;i<=disk&&i<=8;i++)evidence("storage_pressure","STORAGE",dl[i])}
       if(kernel){finding("kernel_limits","HIGH","observed","Kernel capacity warning");for(i=1;i<=kernel&&i<=3;i++)evidence("kernel_limits","IPC",kl[i])}
       if(panel){finding("panel_response","WARNING","observed","Panel HTTP/TLS transport or server error");evidence("panel_response","PANEL","affected probe rows=" panel);missing("panel_response","TLS name mismatch by IP and historical logs do not establish panel outage")}
       if(oom){finding("historical_oom","WARNING","historical","OOM-related lines in retained boot logs");evidence("historical_oom","BOOT","matching lines=" oom " (not unique events)")}
