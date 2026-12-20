@@ -385,10 +385,13 @@ AUDIT_MODE=${AUDIT_MODE:-auto}
 AUDIT_FOCUS=${AUDIT_FOCUS:-}
 if [[ ! "$AUDIT_MODE" =~ ^(quick|auto|deep)$ ]]; then echo "AUDIT_MODE must be quick, auto or deep" >&2; exit 2; fi
 if [ -n "$AUDIT_FOCUS" ] && [[ ! "$AUDIT_FOCUS" =~ ^(ipc|web|database|resources|disk|network|history|ssh|tls)(,(ipc|web|database|resources|disk|network|history|ssh|tls))*$ ]]; then echo "Invalid AUDIT_FOCUS" >&2; exit 2; fi
-AUDIT_ADAPT_BUDGET=$(audit_number "${AUDIT_ADAPT_BUDGET:-90}" 90 300)
+if [ "$AUDIT_MODE" = quick ] && [ -n "$AUDIT_FOCUS" ]; then echo "AUDIT_FOCUS requires auto or deep mode" >&2; exit 2; fi
+adapt_budget_default=90; adapt_commands_default=36; adapt_modules_default=7
+if [ "$AUDIT_MODE" = deep ]; then adapt_budget_default=180; adapt_commands_default=60; adapt_modules_default=9; fi
+AUDIT_ADAPT_BUDGET=$(audit_number "${AUDIT_ADAPT_BUDGET:-$adapt_budget_default}" "$adapt_budget_default" 300)
 AUDIT_ADAPT_TIMEOUT=$(audit_number "${AUDIT_ADAPT_TIMEOUT:-8}" 8 20)
-AUDIT_ADAPT_MAX_COMMANDS=$(audit_number "${AUDIT_ADAPT_MAX_COMMANDS:-36}" 36 80)
-AUDIT_ADAPT_MAX_MODULES=$(audit_number "${AUDIT_ADAPT_MAX_MODULES:-7}" 7 9)
+AUDIT_ADAPT_MAX_COMMANDS=$(audit_number "${AUDIT_ADAPT_MAX_COMMANDS:-$adapt_commands_default}" "$adapt_commands_default" 80)
+AUDIT_ADAPT_MAX_MODULES=$(audit_number "${AUDIT_ADAPT_MAX_MODULES:-$adapt_modules_default}" "$adapt_modules_default" 9)
 AUDIT_DOMAIN="${AUDIT_DOMAIN:-}"
 audit_domain_ok() {
   # HTTP Host/SNI needs an actual DNS hostname, not a wildcard, literal IP,
@@ -2227,7 +2230,7 @@ audit_adapt_cmd() {
   ((AUDIT_ADAPT_COUNT+=1))
   limit=$AUDIT_ADAPT_TIMEOUT; ((limit<remain)) || limit=$((remain-1))
   printf 'ADAPT_COMMAND id=%s:' "$label"; printf ' %q' "$@"; printf '\n'
-  timeout -k 1s "${limit}s" "$@" 2>&1 | awk 'NR<=50{print substr($0,1,1000)} END{if(NR>50)printf "[!] adaptive output capped: %d lines omitted\n",NR-50}'
+  timeout -k 1s "${limit}s" "$@" 2>&1 | awk 'NR<=12{print substr($0,1,1000);next}{buf[(NR-13)%38]=substr($0,1,1000)} END{if(NR>50)printf "[!] adaptive output capped: %d middle lines omitted\n",NR-50;start=NR-37;if(start<13)start=13;for(i=start;i<=NR;i++)print buf[(i-13)%38]}'
   rc=${PIPESTATUS[0]}
   if [ "$rc" = 0 ]; then printf 'ADAPT_CHECK id=%s status=OK\n' "$label"
   elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then printf 'ADAPT_CHECK id=%s status=TIMEOUT exit=%s\n' "$label" "$rc"
@@ -2292,9 +2295,11 @@ audit_adapt_module() {
       audit_adapt_cmd net_routes4 ip -4 route show
       audit_adapt_cmd net_routes6 ip -6 route show
       audit_adapt_cmd net_sockets ss -s
-      audit_adapt_cmd net_counters nstat -az
+      audit_adapt_cmd net_counters_before cat /proc/net/snmp /proc/net/netstat
+      if ((AUDIT_ADAPT_DEADLINE-SECONDS>3)); then audit_adapt_cmd net_sample_wait sleep 2; fi
+      audit_adapt_cmd net_counters_after cat /proc/net/snmp /proc/net/netstat
       audit_adapt_cmd net_conntrack cat /proc/sys/net/netfilter/nf_conntrack_count /proc/sys/net/netfilter/nf_conntrack_max
-      echo "ADAPT_NOTE network counters are cumulative; no external reachability or packet loss conclusion from a single snapshot."
+      echo "ADAPT_NOTE kernel counter deltas are aggregate observations; no per-destination or external reachability conclusion."
       ;;
     history)
       if audit_systemd; then audit_adapt_cmd recent_boot_errors journalctl -b -p err --no-pager -n 40 -o short-iso; fi
@@ -2330,25 +2335,96 @@ audit_adapt_module() {
   esac
 }
 
+# Facts from recognized successful checks; sampled historical logs only
+# trigger further read-only checks, never prove current causation.
+audit_adapt_facts() {
+  LC_ALL=C awk '
+    function clear( k){for(k in row)delete row[k];nr=0}
+    function val(key, i,a){for(i=1;i<=NF;i++){split($i,a,"=");if(a[1]==key)return a[2]}return ""}
+    function emit(k,v){printf "ADAPT_FACT %s=%s\n",k,v}
+    function trigger(k,why){if(!tr[k]++)printf "ADAPT_TRIGGER module=%s reason=%s\n",k,why}
+    function procnet(phase, i,key,h,v,n,j){
+      for(i=1;i<nr;i++){
+        n=split(row[i],h,/[[:space:]]+/)
+        if(h[1]!="Tcp:" && h[1]!="TcpExt:" && h[1]!="Ip:")continue
+        if(h[2]~/^[0-9]+$/)continue
+        split(row[i+1],v,/[[:space:]]+/)
+        if(v[1]!=h[1] || v[2]!~/^[0-9]+$/)continue
+        for(j=2;j<=n;j++){
+          key=h[1] h[j]
+          if(key~/^Tcp:(RetransSegs|OutSegs|InErrs|AttemptFails|EstabResets)$|^TcpExt:(ListenDrops|ListenOverflows|TCPTimeouts|TCPBacklogDrop)$|^Ip:(InDiscards|OutDiscards)$/){
+            if(v[j]!~/^[0-9]+$/)continue
+            if(phase=="before")base[key]=v[j]+0
+            else if(key in base && v[j]+0>=base[key])emit("net_delta_" key,v[j]-base[key])
+          }
+        }
+      }
+    }
+    function finish(id, i,a,x,rows,busy,io,steal,mutex,worker,db,seenid){
+      if(id=="sem_limits"){for(i=1;i<=nr;i++)if(row[i]~/^kernel.sem = [[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+/){split(row[i],a,/[[:space:]]+/);emit("sem_limits",a[3] "/" a[4] "/" a[5] "/" a[6])}}
+      if(id=="sem_usage"){for(i=1;i<=nr;i++)if(row[i]~/^used arrays = [0-9]+$/){split(row[i],a," ");emit("sem_arrays",a[4])}else if(row[i]~/^allocated semaphores = [0-9]+$/){split(row[i],a," ");emit("sem_allocated",a[4])}}
+      if(id=="apache_state"||id=="ssh_state"){seenid="";for(i=1;i<=nr;i++){x=row[i];if(x~/^Id=(httpd|apache2|ssh|sshd)\.service$/){seenid=x;sub(/^Id=/,"",seenid)}else if(seenid!=""&&x~/^(ActiveState|SubState|Result)=[a-z-]+$/)emit("service_" seenid,x)}}
+      if(id=="db_status"||id=="db_limits"){
+        for(i=1;i<=nr;i++){split(row[i],a,/[[:space:]]+/);if(a[1]~/^(Threads_connected|Threads_running|Max_used_connections|Innodb_row_lock_current_waits|Innodb_row_lock_waits|Innodb_row_lock_time|Slow_queries|max_connections|Uptime)$/&&a[2]~/^[0-9]+$/)emit("db_" a[1],a[2])}
+      }
+      if(id=="db_waits_legacy"||id=="db_waits_modern"){if(nr==1&&row[1]~/^[0-9]+$/)emit(id,row[1])}
+      if(id=="repeat_vmstat"){
+        for(i=1;i<=nr;i++){x=row[i];sub(/^[[:space:]]+/,"",x);split(x,a,/[[:space:]]+/);if(a[1]!~/^[0-9]+$/||a[17]!~/^[0-9]+$/)continue;if(++rows==1)continue;busy+=a[13]+a[14];io+=a[16];steal+=a[17]}
+        if(rows>1)printf "ADAPT_FACT repeat_cpu_samples=%d busy_avg=%.1f iowait_avg=%.1f steal_avg=%.1f\n",rows-1,busy/(rows-1),io/(rows-1),steal/(rows-1)
+      }
+      if(id=="net_counters_before")procnet("before")
+      if(id=="net_counters_after"&&wait_ok)procnet("after")
+      if(id=="net_sample_wait")wait_ok=1
+      if(id=="web_error_sample"||id=="web_journal"){
+        for(i=1;i<=nr;i++){x=tolower(row[i]);if(x~/ah00023|ah01760|couldn.t create.*mutex/)mutex++;if(x~/max_children|server reached maxrequestworkers/)worker++;if(x~/too many connections|lock wait timeout|mysql server has gone away|sqlstate.*(2002|2006|1040)|error establishing a database connection/)db++}
+        if(mutex){emit("web_sample_mutex",mutex);trigger("ipc","sampled mutex/startup error")}
+        if(worker){emit("web_sample_worker_capacity",worker);trigger("resources","sampled worker saturation")}
+        if(db){emit("web_sample_database_error",db);trigger("database","sampled DB error in web logs")}
+      }
+    }
+    /^ADAPT_COMMAND id=/{clear();id=$2;sub(/^id=/,"",id);sub(/:$/,"",id);next}
+    /^ADAPT_CHECK id=/{if(val("status")=="OK"&&val("id")==id)finish(id);clear();id="";next}
+    id!="" && nr<50 {row[++nr]=$0}
+  ' "$1"
+}
+
 audit_adaptive() {
-  local plan="$1" module reason
+  local plan="$1" module reason index=0 key entry
   local AUDIT_ADAPT_DEADLINE=$((SECONDS+AUDIT_ADAPT_BUDGET)) AUDIT_ADAPT_COUNT=0
   local modules=0
+  local -a queue=() reasons=()
+  local -A queued=()
   sep "INCIDENT — ADAPTIVE DIAGNOSTICS"
   echo "ADAPT_POLICY mode=$AUDIT_MODE budget=${AUDIT_ADAPT_BUDGET}s command_timeout=${AUDIT_ADAPT_TIMEOUT}s command_cap=$AUDIT_ADAPT_MAX_COMMANDS module_cap=$AUDIT_ADAPT_MAX_MODULES"
   if [ "$AUDIT_MODE" = quick ]; then echo "ADAPT_NOTE quick mode: adaptive phase not executed"; return 0; fi
-  if [ ! -s "$plan" ]; then echo "ADAPT_NOTE no rule triggered; not proof of health"; return 0; fi
   while IFS=$'\t' read -r module reason; do
     [[ "$module" =~ ^(ipc|web|database|resources|disk|network|history|ssh|tls)$ ]] || continue
+    [ -z "${queued[$module]+x}" ] || continue
+    queued[$module]=1; queue+=("$module"); reasons+=("$reason")
+  done < "$plan"
+  if [ "${#queue[@]}" = 0 ]; then echo "ADAPT_NOTE no rule triggered; not proof of health"; return 0; fi
+  while ((index<${#queue[@]})); do
+    module=${queue[index]}; reason=${reasons[index]}; ((index+=1))
     printf 'ADAPT_PLAN module=%s reason=%s\n' "$module" "$reason"
     if ((modules>=AUDIT_ADAPT_MAX_MODULES || SECONDS>=AUDIT_ADAPT_DEADLINE || AUDIT_ADAPT_COUNT>=AUDIT_ADAPT_MAX_COMMANDS)); then
       printf 'ADAPT_MODULE module=%s status=SKIPPED reason=budget\n' "$module"; continue
     fi
     ((modules+=1))
     printf 'ADAPT_MODULE module=%s status=START\n' "$module"
-    audit_adapt_module "$module"
+    audit_adapt_module "$module" > "$AUDIT_TMP/adapt-module" 2>&1
+    cat "$AUDIT_TMP/adapt-module"
+    audit_adapt_facts "$AUDIT_TMP/adapt-module" > "$AUDIT_TMP/adapt-facts"
+    cat "$AUDIT_TMP/adapt-facts"
+    while IFS= read -r entry; do
+      if [[ "$entry" =~ ^ADAPT_TRIGGER[[:space:]]module=(ipc|web|database|resources|disk|network|history|ssh|tls)[[:space:]]reason= ]]; then
+        key="${BASH_REMATCH[1]}"
+        [ -z "${queued[$key]+x}" ] || continue
+        queued[$key]=1; queue+=("$key"); reasons+=("follow-up from $module: ${entry#*reason=}")
+      fi
+    done < "$AUDIT_TMP/adapt-facts"
+    rm -f -- "$AUDIT_TMP/adapt-module" "$AUDIT_TMP/adapt-facts"
     printf 'ADAPT_MODULE module=%s status=END (inspect individual checks)\n' "$module"
-  done < "$plan"
+  done
   printf 'ADAPT_TOTAL modules_started=%s commands_started=%s\n' "$modules" "$AUDIT_ADAPT_COUNT"
 }
 
@@ -2378,6 +2454,13 @@ audit_incident_summary() {
     sec ~ /BOOT HISTORY/ && /Out of memory: Killed process|oom-kill/ {oom++}
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_MODULE / {if(val("status")=="START")started++;else if(val("status")=="SKIPPED")mskip++}
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_CHECK / {st=val("status");if(st=="OK")ok++;else if(st=="SKIPPED")skip++;else if(st=="ERROR"||st=="TIMEOUT")err++}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT sem_arrays=[0-9]+$/ {sem_now=val("sem_arrays")}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT sem_limits=/ {split(val("sem_limits"),sl,"/");sem_limit_now=sl[4]}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT service_(httpd|apache2)\.service=ActiveState=active$/ {apache_now_active=1}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT db_Innodb_row_lock_current_waits=[0-9]+$/ {db_now=val("db_Innodb_row_lock_current_waits")}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT db_waits_(legacy|modern)=[0-9]+$/ {split($2,a,"=");if(a[2]+0>lock_rows)lock_rows=a[2]+0;lock_seen=1}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT repeat_cpu_samples=/ {repeat_cpu=$0}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT net_delta_/ {split($2,a,"=");if(a[2]+0>0&&a[1]!~/OutSegs$/){net_count++;if(net_count<=5)net[net_count]=$2}}
     END {
       print "===================================================="
       print "## INCIDENT SUMMARY / EVIDENCE AND COVERAGE"
@@ -2387,19 +2470,25 @@ audit_incident_summary() {
         finding("ipc_capacity",(pct(arr)>=90||pct(sems)>=90)?"CRITICAL":"WARNING","observed","Semaphore capacity pressure in current namespace")
         evidence("ipc_capacity","IPC","arrays=" arr " semaphores=" sems)
         if(apache_owner!="")evidence("ipc_capacity","IPC","Apache-owned arrays=" apache_owner)
-        if(apache_bad&&!apache_active&&mutex&&(pct(arr)>=90||pct(sems)>=90)){
+        if(sem_now!=""&&sem_limit_now>0)evidence("ipc_capacity","ADAPTIVE","repeat arrays=" sem_now "/" sem_limit_now)
+        if(apache_bad&&!apache_active&&!apache_now_active&&mutex&&(pct(arr)>=90||pct(sems)>=90)){
+          if(sem_now!=""&&sem_limit_now>0&&100*sem_now/sem_limit_now<75){finding("apache_ipc_changed","WARNING","hypothesis","Primary IPC array pressure no longer present in repeat sample; state changed during audit")}
+          else {
           finding("apache_ipc","CRITICAL","high-hypothesis","Apache startup failure consistent with IPC exhaustion")
           evidence("apache_ipc","SERVICES","Apache failed or restarting")
           evidence("apache_ipc","IPC","high capacity plus sampled mutex signals=" mutex)
           if(backends)evidence("apache_ipc","WEB","missing upstream listeners observed; association with Apache must be checked")
           missing("apache_ipc","Verify current ownership and service-specific errors; do not remove IPC solely from this report")
-        }else if(apache_active)evidence("ipc_capacity","SERVICES","Apache active in primary snapshot; no Apache outage inferred")
+          }
+        }else if(apache_active||apache_now_active)evidence("ipc_capacity","SERVICES","Apache active in primary snapshot; no Apache outage inferred")
         else missing("ipc_capacity","Current service-specific startup error and ownership needed to attribute failure")
       }
       if(services){finding("service_state","HIGH","observed","Service failure/restart loop detected");evidence("service_state","SERVICES","findings=" services)}
       if(backends||badsite){finding("web_health","HIGH","observed","Site/upstream checks require attention; root cause not established");evidence("web_health","WEB","bad site rows=" badsite+0 " missing upstream rows=" backends+0);for(i=1;i<=badsite&&i<=5;i++)evidence("web_health","WEB",site[i]);missing("web_health","Check vhost mapping, backend response, and current application errors")}
       if(cpu_seen&&(cpu>=80||io>=15||steal>=10)){finding("runtime_pressure","WARNING","observed","Short CPU/IO sample exceeds heuristic threshold");evidence("runtime_pressure","LIVE",cpu_line);missing("runtime_pressure","Compare repeated samples, process metrics and historical workload")}
-      if(dbwait){finding("database_waits","WARNING","hypothesis","Database wait states observed; not proof of blocking SQL or cause of site failure");for(i=1;i<=dbwait&&i<=3;i++)evidence("database_waits","LIVE",db[i]);missing("database_waits","Current lock counts and service/application timing required")}
+      if(dbwait||db_now+0>0||lock_rows>0){finding("database_waits","WARNING","hypothesis","Database wait states/lock rows observed; not proof of cause of site failure");for(i=1;i<=dbwait&&i<=3;i++)evidence("database_waits","LIVE",db[i]);if(db_now!="")evidence("database_waits","ADAPTIVE","current InnoDB row lock waits=" db_now);if(lock_seen)evidence("database_waits","ADAPTIVE","lock wait table rows=" lock_rows+0);missing("database_waits","Correlate current lock counts with affected application and timing")}
+      if(repeat_cpu!="")evidence("runtime_sample","ADAPTIVE",repeat_cpu)
+      if(net_count){finding("network_counters","INFO","observed","Kernel TCP/IP error or retransmit counters increased during short sample");for(i=1;i<=net_count&&i<=5;i++)evidence("network_counters","ADAPTIVE",net[i]);missing("network_counters","Compare rates, interface counters and external endpoint measurements before attributing packet loss")}
       if(disk){finding("storage_pressure","HIGH","observed","Filesystem or inode pressure");for(i=1;i<=disk&&i<=3;i++)evidence("storage_pressure","STORAGE",dl[i])}
       if(kernel){finding("kernel_limits","HIGH","observed","Kernel capacity warning");for(i=1;i<=kernel&&i<=3;i++)evidence("kernel_limits","IPC",kl[i])}
       if(panel){finding("panel_response","WARNING","observed","Panel HTTP/TLS transport or server error");evidence("panel_response","PANEL","affected probe rows=" panel);missing("panel_response","TLS name mismatch by IP and historical logs do not establish panel outage")}
@@ -3060,7 +3149,7 @@ echo "===================================================="
 AUDIT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/server-audit.XXXXXXXX") || exit 1
 RAW="$AUDIT_TMP/raw"
 FINAL="$AUDIT_TMP/final"
-cleanup() { rm -f -- "$RAW" "$FINAL" "$AUDIT_TMP/plan" "$AUDIT_TMP/summary" "$AUDIT_TMP/combined" "$AUDIT_TMP/paste-delete-status" "$AUDIT_TMP/paste-payload" "$AUDIT_TMP/paste-compact" "$AUDIT_TMP/paste-response" "$AUDIT_TMP/paste-nc-error" "$AUDIT_TMP/paste-received"; rmdir -- "$AUDIT_TMP" 2>/dev/null || true; }
+cleanup() { rm -f -- "$RAW" "$FINAL" "$AUDIT_TMP/plan" "$AUDIT_TMP/summary" "$AUDIT_TMP/combined" "$AUDIT_TMP/adapt-module" "$AUDIT_TMP/adapt-facts" "$AUDIT_TMP/paste-delete-status" "$AUDIT_TMP/paste-payload" "$AUDIT_TMP/paste-compact" "$AUDIT_TMP/paste-response" "$AUDIT_TMP/paste-nc-error" "$AUDIT_TMP/paste-received"; rmdir -- "$AUDIT_TMP" 2>/dev/null || true; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -3087,7 +3176,7 @@ if audit_incident_summary "$RAW" "$MAIN_RC" > "$AUDIT_TMP/summary"; then
   if [ -s "$AUDIT_TMP/combined" ]; then mv -- "$AUDIT_TMP/combined" "$RAW"; fi
 fi
 # Raw derivatives must not survive while waiting for upload consent.
-rm -f -- "$AUDIT_TMP/plan" "$AUDIT_TMP/summary" "$AUDIT_TMP/combined"
+rm -f -- "$AUDIT_TMP/plan" "$AUDIT_TMP/summary" "$AUDIT_TMP/combined" "$AUDIT_TMP/adapt-module" "$AUDIT_TMP/adapt-facts"
 
 # Print high-priority incident sections first; explicitly flag opt-in truncation.
 RAW_LINES=$(wc -l < "$RAW" 2>/dev/null || echo 0)
@@ -3328,7 +3417,7 @@ paste_prepare() {
       }
       if(t ~ /^(LIVE_CPU|LOAD_SNAPSHOT|DB_ACTIVITY|IPC_SEM|IPC_FINDING|IPC_LOG|KERNEL_LIMIT|KERNEL_FINDING) /){add(t,10);next}
       if(t ~ /^DIAG_(FINDING|EVIDENCE|MISSING|COVERAGE|POLICY|NOTE) /){add(t,10);next}
-      if(t ~ /^ADAPT_(PLAN|MODULE|CHECK|TOTAL|POLICY) /){add(t,9);next}
+      if(t ~ /^ADAPT_(PLAN|MODULE|CHECK|TOTAL|POLICY|FACT|TRIGGER) /){add(t,9);next}
       if(t ~ /^ADAPT_COMMAND /){add(t,7);next}
       if(t ~ /^SERVICE_FINDING /){add(t,10);next}
       if(t ~ /^SYSLOG /){add(t,7);next}
