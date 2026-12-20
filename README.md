@@ -1,4 +1,6 @@
-# server-audit v3.7.0
+# server-audit v4.0.0-beta.1 — экспериментальная ветка
+
+**Внимание:** ветка `develop/v4.0.0` предназначена для тестирования. Стабильная версия остаётся в `main`. Не заменяйте рабочий запуск до проверки на ваших серверах.
 
 Универсальная диагностика Linux-сервера для технической поддержки. Один
 Bash-скрипт без установки обязательных зависимостей: определяет доступный стек, собирает
@@ -10,19 +12,19 @@ Bash-скрипт без установки обязательных завис�
 На сервере от root:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/main/server_audit.sh | bash
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/develop/v4.0.0/server_audit.sh | bash
 ```
 
 Если вы уже знаете проблемный домен, приоритетно проверяйте его:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/main/server_audit.sh | AUDIT_DOMAIN=example.com PASTE=0 bash
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/develop/v4.0.0/server_audit.sh | AUDIT_DOMAIN=example.com PASTE=0 bash
 ```
 
 Можно сначала скачать и прочитать код:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/main/server_audit.sh -o server_audit.sh
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/develop/v4.0.0/server_audit.sh -o server_audit.sh
 sudo bash server_audit.sh
 ```
 
@@ -31,7 +33,7 @@ sudo bash server_audit.sh
 локального терминала:
 
 ```bash
-ssh root@SERVER_IP 'curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/main/server_audit.sh | PASTE=0 bash' > report.txt
+ssh root@SERVER_IP 'curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/develop/v4.0.0/server_audit.sh | PASTE=0 bash' > report.txt
 ```
 
 Передавайте этот отчёт инженеру или в чат целиком. Перед передачей проверьте
@@ -110,7 +112,7 @@ ssh root@SERVER_IP 'curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/
 Пример для панели на нестандартном порту:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/main/server_audit.sh | AUDIT_PANEL_HOST=panel.example.com AUDIT_PANEL_PORT=9443 PASTE=0 bash
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/develop/v4.0.0/server_audit.sh | AUDIT_PANEL_HOST=panel.example.com AUDIT_PANEL_PORT=9443 PASTE=0 bash
 ```
 
 ### Веб-серверы и 502/503/504
@@ -230,7 +232,7 @@ curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/main/se
 Пример проверки внутренней страницы:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/main/server_audit.sh | AUDIT_DOMAIN=example.com AUDIT_PATH=/catalog/ PASTE=0 bash
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/develop/v4.0.0/server_audit.sh | AUDIT_DOMAIN=example.com AUDIT_PATH=/catalog/ PASTE=0 bash
 ```
 
 ### Боты и нагрузка по access-логам
@@ -311,7 +313,13 @@ DDoS или взлом. Нестандартный формат логов мо�
 | AUDIT_LOG_LINES | 20 | Строк ошибок на файл, 1–100 |
 | AUDIT_BOT_FILES | 12 | Лимит access logs, 1–60 |
 | AUDIT_BOT_LINES | 10000 | Строк access log на файл, 1–10000 |
-| AUDIT_REPORT_LINES | 8000 | Итоговый лимит строк, 1–20000 |
+| AUDIT_REPORT_LINES | 0 | 0: весь собранный и отфильтрованный отчёт; положительный лимит 1–20000 |
+| AUDIT_MODE | auto | quick: базовый снимок; auto: полный первичный аудит + проверки по признакам; deep: принудительный план всех адаптивных модулей |
+| AUDIT_FOCUS | пусто | Список через запятую: ipc,web,database,resources,disk,network,history,ssh,tls (auto/deep) |
+| AUDIT_ADAPT_BUDGET | 90 / 180 | Бюджет адаптивной фазы, секунды, auto/deep (до 300) |
+| AUDIT_ADAPT_TIMEOUT | 8 | Лимит одной команды адаптивной фазы, секунды (до 20) |
+| AUDIT_ADAPT_MAX_COMMANDS | 36 / 60 | Лимит команд auto/deep (до 80) |
+| AUDIT_ADAPT_MAX_MODULES | 7 / 9 | Лимит модулей auto/deep (до 9) |
 | SKIP_NET | 0 | 1: не выполнять внешние сетевые тесты и публичную отправку |
 | SKIP_HTTP | 0 | 1: не делать локальные и целевой внешний HTTP GET |
 | DEEP_DISK | 0 | 1: принудительно выполнить ограниченный du, даже если диск не заполнен |
@@ -417,6 +425,7 @@ bash tests/sites.sh
 bash tests/app_routes.sh
 bash tests/control_plane.sh
 bash tests/kernel_compat.sh
+bash tests/adaptive.sh
 python3 tests/redaction.py
 python3 tests/hmac.py
 python3 tests/paste.py
@@ -471,3 +480,34 @@ MIT.
 - Службы: явная пометка auto-restart, нормализация недоступных/неограниченных systemd-счётчиков, пропуск неинстанцированных шаблонов. Ограниченная выборка сохранённых текстовых системных журналов при анализе истории; старые сообщения не доказывают текущую проблему.
 - Компактный отчёт сохраняет приоритетные IPC и service findings. Регрессионный тест: `bash tests/kernel_compat.sh`.
 - Bash 4.2/4.3: устранены проблемные case-шаблоны внутри process substitution в анализе access-логов.
+
+
+## v4.0.0-beta.1 — адаптивная диагностика
+
+Этапы: первичный отчёт → очередь модулей по обнаруженным признакам → ограниченные дополнительные проверки → новые факты и, при необходимости, дополнительные модули → сводка гипотез, доказательств, ограничений и исходных данных.
+
+- `AUDIT_MODE=auto` — стандартный полный аудит с адаптивными проверками по признакам. `quick` — сокращённый снимок, без углублённой фазы. `deep` — план всех девяти модулей, но проверки могут быть пропущены при исчерпании бюджета.
+- IPC: повторное использование семафоров, лимиты и состояние Apache. Web: слушатели, сокеты, процессы, выборка журналов; новые сигналы запускают IPC, БД или ресурсы. Database: агрегированные статусы и количество ожиданий блокировок (без SQL-текста пользовательских запросов).
+- Resources: повторные vmstat, pidstat/iostat при наличии. Disk: блоки, inode, удалённые открытые файлы, ограниченные низкоприоритетные сканы. Network: интерфейсы, маршруты, счётчики TCP/IP до и после короткого интервала.
+- History: доступные журналы и выборки sar за текущий/предыдущий день при наличии. SSH: состояние, конфигурация, слушатели, firewall. TLS: метаданные локального сертификата при однозначном IPv4 listener и известном имени; это не подтверждает доверие цепочки или внешнюю доступность.
+- Каждый модуль выполняется не более одного раза. Бюджеты относятся к дополнительной фазе; первичный аудит имеет собственные лимиты, как в v3.7.0. Без timeout адаптивные команды пропускаются. Команды фиксированы в коде; текст журналов не исполняется.
+- Сводка DIAG_FINDING, DIAG_EVIDENCE, DIAG_LINK, DIAG_MISSING и DIAG_COVERAGE добавляется к отчёту, а не заменяет его. Гипотезы не являются доказанными причинами. Старые ошибки не считаются текущим отказом; противоречивые повторные данные снижают определённость.
+- ADAPT_CHECK отмечает успешность запуска команды, а не исправность сервиса. ADAPT_DATA — ограниченный первичный вывод, ADAPT_FACT — распознанные структурированные значения, ADAPT_TRIGGER — причина дополнительных проверок.
+- Полный собранный отчёт по умолчанию не обрезается по количеству строк; отдельные команды, выборки и сканы сохраняют ограничения. Termbin по-прежнему ограничен размером, компактная версия содержит пометки об опущенных данных. Перед внешней передачей проверьте отчёт на чувствительные данные.
+- Скрипт не исправляет сервер автоматически. Не запускает ipcrm, рестарты, установку пакетов, изменения SWAP, sysctl, firewall или конфигураций.
+
+Примеры запуска тестовой ветки (без публикации отчёта):
+
+```bash
+curl -fsSL "https://raw.githubusercontent.com/lyfreedomitsme/server-audit/develop/v4.0.0/server_audit.sh?v=$(date +%s)" -o /tmp/server_audit_v4.sh &&
+bash -n /tmp/server_audit_v4.sh &&
+PASTE=0 AUDIT_MODE=auto bash /tmp/server_audit_v4.sh
+```
+
+```bash
+PASTE=0 AUDIT_MODE=quick bash /tmp/server_audit_v4.sh
+PASTE=0 AUDIT_MODE=auto AUDIT_FOCUS=network,ssh SKIP_NET=1 bash /tmp/server_audit_v4.sh
+PASTE=0 AUDIT_MODE=deep bash /tmp/server_audit_v4.sh
+```
+
+Для сравнения со стабильной версией сохраняйте оба отчёта у себя, проверяйте реальные ошибки, ложные срабатывания, пропуски и время выполнения. CI проверяет синтетические сценарии, а не все реальные панели и серверы. Слияние с main только после ручной проверки.
