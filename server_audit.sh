@@ -1460,13 +1460,14 @@ audit_bot_traffic() {
     local sample_rc=$?
     [ "$sample_rc" -eq 0 ] || echo "[!] access-log sample incomplete (exit=$sample_rc)"
   done < <(
+    # Bash 4.2/4.3 can misparse case patterns inside process substitution.
     for f in "${candidates[@]}"; do
       [ -f "$f" ] && [ -r "$f" ] || continue
-      case "${f##*/}" in *error*|*err*|*sslcache*|*bytes*|*.gz|*.zip|*.1|*.bak|*.old) continue ;; esac
-      case "$f" in *$'\t'*|*$'\n'*) continue ;; esac
+      if [[ ${f##*/} == *error* || ${f##*/} == *err* || ${f##*/} == *sslcache* || ${f##*/} == *bytes* || ${f##*/} == *.gz || ${f##*/} == *.zip || ${f##*/} == *.1 || ${f##*/} == *.bak || ${f##*/} == *.old ]]; then continue; fi
+      if [[ $f == *$'\t'* || $f == *$'\n'* ]]; then continue; fi
       priority=0
       if [ -n "$d" ]; then
-        case "$f" in */"$d".log|*/"$d".access.log|*/"$d"|*/"$d"-ssl_log|*/"$d"/logs/*) priority=1 ;; esac
+        if [[ $f == */"$d".log || $f == */"$d".access.log || $f == */"$d" || $f == */"$d"-ssl_log || $f == */"$d"/logs/* ]]; then priority=1; fi
       fi
       mtime=$(stat -Lc %Y "$f" 2>/dev/null || echo 0)
       printf '%s\t%s\t%s\n' "$priority" "$mtime" "$f"
