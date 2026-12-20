@@ -6,6 +6,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sed '/^main_audit() {/,$d' server_audit.sh > "$tmp/functions.sh"
 source "$tmp/functions.sh"
+# The fixture curl implements modern pinning; legacy mode has its own tests.
+AUDIT_CURL_MODE=connect-to
 fail() { echo "FAIL: $*" >&2; exit 1; }
 contains() { grep -Fq -- "$2" <<< "$1" || fail "missing '$2'"; }
 absent() { if grep -Fq -- "$2" <<< "$1"; then fail "unexpected '$2'"; fi; }
