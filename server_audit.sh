@@ -385,14 +385,14 @@ if [ "$AUDIT_REPORT_LINES" != 0 ]; then AUDIT_REPORT_LINES=$(audit_number "$AUDI
 AUDIT_MODE=${AUDIT_MODE:-auto}
 AUDIT_FOCUS=${AUDIT_FOCUS:-}
 if [[ ! "$AUDIT_MODE" =~ ^(quick|auto|deep)$ ]]; then echo "AUDIT_MODE must be quick, auto or deep" >&2; exit 2; fi
-if [ -n "$AUDIT_FOCUS" ] && [[ ! "$AUDIT_FOCUS" =~ ^(ipc|web|database|resources|disk|network|history|ssh|tls)(,(ipc|web|database|resources|disk|network|history|ssh|tls))*$ ]]; then echo "Invalid AUDIT_FOCUS" >&2; exit 2; fi
+if [ -n "$AUDIT_FOCUS" ] && [[ ! "$AUDIT_FOCUS" =~ ^(ipc|web|database|resources|disk|network|history|ssh|tls|packages|docker)(,(ipc|web|database|resources|disk|network|history|ssh|tls|packages|docker))*$ ]]; then echo "Invalid AUDIT_FOCUS" >&2; exit 2; fi
 if [ "$AUDIT_MODE" = quick ] && [ -n "$AUDIT_FOCUS" ]; then echo "AUDIT_FOCUS requires auto or deep mode" >&2; exit 2; fi
 adapt_budget_default=90; adapt_commands_default=36; adapt_modules_default=7
-if [ "$AUDIT_MODE" = deep ]; then adapt_budget_default=180; adapt_commands_default=60; adapt_modules_default=9; fi
+if [ "$AUDIT_MODE" = deep ]; then adapt_budget_default=180; adapt_commands_default=60; adapt_modules_default=11; fi
 AUDIT_ADAPT_BUDGET=$(audit_number "${AUDIT_ADAPT_BUDGET:-$adapt_budget_default}" "$adapt_budget_default" 300)
 AUDIT_ADAPT_TIMEOUT=$(audit_number "${AUDIT_ADAPT_TIMEOUT:-8}" 8 20)
 AUDIT_ADAPT_MAX_COMMANDS=$(audit_number "${AUDIT_ADAPT_MAX_COMMANDS:-$adapt_commands_default}" "$adapt_commands_default" 80)
-AUDIT_ADAPT_MAX_MODULES=$(audit_number "${AUDIT_ADAPT_MAX_MODULES:-$adapt_modules_default}" "$adapt_modules_default" 9)
+AUDIT_ADAPT_MAX_MODULES=$(audit_number "${AUDIT_ADAPT_MAX_MODULES:-$adapt_modules_default}" "$adapt_modules_default" 11)
 AUDIT_DOMAIN="${AUDIT_DOMAIN:-}"
 audit_domain_ok() {
   # HTTP Host/SNI needs an actual DNS hostname, not a wildcard, literal IP,
@@ -2037,8 +2037,13 @@ audit_package_health() {
   local AUDIT_TIMEOUT=$AUDIT_PACKAGE_TIMEOUT
   if has dpkg; then
     result=$(audit_cmd dpkg --audit 2>&1); rc=$?
-    if [ "$rc" = 0 ] && [ -z "$result" ]; then echo "PACKAGE dpkg audit: clean"
-    else echo "PACKAGE dpkg audit (exit=$rc):"; printf '%s\n' "$result" | head -n 40; fi
+    if [ "$rc" = 0 ] && [ -z "$result" ]; then echo "PACKAGE dpkg audit: clean"; echo "PACKAGE_STATE check=dpkg status=ok"
+    else
+      echo "PACKAGE dpkg audit (exit=$rc):"; printf '%s\n' "$result" | head -n 40
+      if [ "$rc" = 0 ]; then echo "PACKAGE_STATE check=dpkg status=needs_review"
+      elif [ "$rc" = 124 ] || [ "$rc" = 137 ] || [ "$rc" = 125 ]; then echo "PACKAGE_STATE check=dpkg status=unavailable"
+      else echo "PACKAGE_STATE check=dpkg status=error"; fi
+    fi
     echo "--- installed panel and related package versions/status ---"
     installed=$(audit_cmd dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' 2>/dev/null | grep -Ei ' (fastpanel2[^ ]*|hestia[^ ]*|vesta[^ ]*|ispmanager[^ ]*|isp-system[^ ]*|directadmin[^ ]*|plesk[^ ]*|psa[^ ]*|sw-cp-server[^ ]*|webmin[^ ]*|cloudpanel[^ ]*|mysql-(server|client)[^ ]*|mariadb-(server|client)[^ ]*) ' | head -n 60)
     printf '%s\n' "$installed" | sed '/^$/d;s/^/PACKAGE INSTALLED /'
@@ -2046,6 +2051,10 @@ audit_package_health() {
       # Simulation only. No refresh, install/upgrade, lock deletion or repair.
       result=$(audit_cmd apt-get -s -o Debug::NoLocking=1 check 2>&1); rc=$?
       echo "PACKAGE apt dependency check exit=$rc"; printf '%s\n' "$result" | head -n 35
+      if [ "$rc" = 0 ]; then echo "PACKAGE_STATE check=apt status=ok"
+      elif [ "$rc" = 124 ] || [ "$rc" = 137 ] || [ "$rc" = 125 ]; then echo "PACKAGE_STATE check=apt status=unavailable"
+      else echo "PACKAGE_STATE check=apt status=needs_review"; fi
+      echo "PACKAGE_NOTE repository freshness, downloads and installer-specific dependencies not verified by simulation"
       if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ]; then
         echo "--- repair simulation only (no package removals permitted) ---"
         audit_cmd apt-get -s -o Debug::NoLocking=1 --no-remove --fix-broken install 2>&1 | head -n 40
@@ -2075,6 +2084,7 @@ audit_package_health() {
       if [ "$manager" = dnf ]; then result=$(audit_cmd dnf -C check --dependencies 2>&1); rc=$?
       else result=$(audit_cmd yum -C check dependencies 2>&1); rc=$?; fi
       echo "PACKAGE $manager dependency check exit=$rc"
+      if [ "$rc" = 0 ]; then echo "PACKAGE_STATE check=$manager status=ok"; elif [ "$rc" = 124 ] || [ "$rc" = 137 ] || [ "$rc" = 125 ]; then echo "PACKAGE_STATE check=$manager status=unavailable"; else echo "PACKAGE_STATE check=$manager status=needs_review"; fi
       printf '%s\n' "$result" | head -n 40
       local -a rpm_names=()
       mapfile -t rpm_names < <(printf '%s\n' "$installed" | awk '$1~/^[A-Za-z0-9][A-Za-z0-9+._-]*$/{print $1}' | sort -u | head -n 40)
@@ -2095,7 +2105,7 @@ audit_package_health() {
   else echo "PACKAGE dependency audit unavailable for this package manager"; fi
   if has lslocks; then
     echo "--- visible package-manager locks (no lock file deletion) ---"
-    audit_cmd lslocks -n -o COMMAND,PID,PATH 2>/dev/null | grep -E '/(apt|dpkg|rpm|dnf|yum)/|/var/lib/dpkg/lock|/var/lib/rpm/\.rpm.lock' | head -n 12
+    audit_cmd lslocks -n -o COMMAND,PID,PATH 2>/dev/null | grep -E '/(apt|dpkg|rpm|dnf|yum)/|/var/lib/dpkg/lock|/var/lib/rpm/\.rpm.lock' | head -n 12 | sed 's/^/PACKAGE_LOCK /'
   fi
 }
 
@@ -2287,8 +2297,13 @@ audit_incident_plan() {
       if($2~/^(httpd|apache2)/)apache=1
       if($2~/^(mysql|mysqld|mariadb|postgresql)/)add("database","database service failure")
       if($2~/^(ssh|sshd)\./)add("ssh","SSH service failure")
+      if($2~/^(docker|containerd)\./)add("docker","container runtime service failure")
       add("history","service failure or restart loop")
     }
+    sec ~ /PACKAGE MANAGER/ && /^PACKAGE_STATE / && $0~/status=(needs_review|error|busy)( |$)/ {add("packages","package manager state requires review")}
+    sec ~ /PACKAGE MANAGER/ && /^PACKAGE_LOCK / {add("packages","package-manager lock observed")}
+    sec ~ /^## DOCKER$/ && /^DOCKER_STATE / && $0~/status=(error|timeout)( |$)/ {add("docker","local Docker API unavailable")}
+    sec ~ /^## DOCKER$/ && /^DOCKER_PROBLEMS count=[1-9][0-9]*$/ {add("docker","restarting or unhealthy container observed")}
     sec ~ /LIVE LOAD/ && /^LIVE_CGROUP / {if(val("cpu_quota_pct")+0>=80||val("mem_working_pct")+0>=85||val("pids_pct")+0>=80){add("resources","visible cgroup CPU/memory/PID pressure");add("history","compare pressure with retained history")}if(val("oom_kill_total")+0>0){add("resources","cgroup OOM kill counter");add("history","cgroup OOM history")}}
     sec ~ /LIVE LOAD/ && /^LIVE_CPU /{
       if(val("busy_avg")+0>=80||val("iowait_avg")+0>=15||val("steal_avg")+0>=10||val("blocked_avg")+0>=1){add("resources","CPU, IO or steal pressure");add("history","compare pressure with retained history")}
@@ -2311,10 +2326,10 @@ audit_incident_plan() {
     sec ~ /WEB \/ PHP \/ DB ERROR/ && /upstream timed out|connect\(\) failed.*upstream|upstream prematurely closed/ {add("web","sampled upstream error")}
     END{
       if(apache&&mutex)add("ipc","Apache failure plus sampled mutex errors")
-      if(mode=="deep"){add("ipc","explicit deep mode");add("web","explicit deep mode");add("database","explicit deep mode");add("resources","explicit deep mode");add("disk","explicit deep mode");add("network","explicit deep mode");add("history","explicit deep mode");add("ssh","explicit deep mode");add("tls","explicit deep mode")}
+      if(mode=="deep"){add("ipc","explicit deep mode");add("web","explicit deep mode");add("database","explicit deep mode");add("resources","explicit deep mode");add("disk","explicit deep mode");add("network","explicit deep mode");add("history","explicit deep mode");add("ssh","explicit deep mode");add("tls","explicit deep mode");add("packages","explicit deep mode");add("docker","explicit deep mode")}
       if(focus!=""){m=split(focus,f,",");for(i=1;i<=m;i++)add(f[i],"explicit focus")}
       # Critical dependencies first, deterministic order; no arbitrary commands.
-      m=split("ipc web database resources disk network history ssh tls",p," ")
+      m=split("ipc web database resources disk network packages docker history ssh tls",p," ")
       for(i=1;i<=m;i++)if(p[i] in seen)print p[i] "\t" reason[p[i]]
     }' "$1"
 }
@@ -2394,6 +2409,42 @@ audit_adapt_module() {
         [ -r "$f" ] && [ -f "$f" ] || continue
         audit_adapt_cmd web_error_sample tail -n 25 "$f"
       done
+      ;;
+    packages)
+      audit_adapt_cmd package_processes ps -eo pid,etime,comm
+      if has lslocks; then
+        audit_adapt_cmd package_locks bash -c 'lslocks -n -o COMMAND,PID,PATH | awk "/\/(apt|dpkg|rpm|dnf|yum)\//{print}"'
+      fi
+      if has dpkg; then
+        audit_adapt_cmd package_dpkg dpkg --audit
+        audit_adapt_cmd package_apt apt-get -s -o Debug::NoLocking=1 check
+        audit_adapt_cmd package_docker_inventory dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' 'docker*' 'containerd*' 'runc'
+        if has apt-cache; then
+          audit_adapt_cmd package_docker_candidates bash -c 'apt-cache policy docker.io docker-ce containerd containerd.io | awk "/^[^[:space:]].*:$/ || /^[[:space:]]+(Installed|Candidate):/"'
+        fi
+        if has apt-get && has dpkg-query && audit_cmd dpkg-query -W -f='${db:Status-Abbrev}' docker-ce 2>/dev/null | grep -q '^ii'; then
+          audit_adapt_cmd package_docker_no_remove apt-get -s -o Debug::NoLocking=1 --no-remove install docker.io
+          echo "ADAPT_NOTE alternate Docker package simulation only; refusal to remove installed Docker CE is expected, not proof of an installer failure"
+        fi
+        for f in /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log; do
+          [ -r "$f" ] && [ -f "$f" ] || continue
+          audit_adapt_cmd package_log_sample bash -c 'tail -n 180 "$1" | grep -Ei "^(Start-Date|End-Date|Error:|E:|W:|dpkg: error)|unmet dependencies|could not get lock|failed to fetch|unable to locate package|no installation candidate|no space left on device" | tail -n 30; exit 0' bash "$f"
+        done
+      elif has rpm; then
+        audit_adapt_cmd package_rpm_runtime rpm -q docker-ce docker-ce-cli moby-engine containerd.io containerd runc
+        if has dnf; then audit_adapt_cmd package_rpm_check dnf -C check --dependencies
+        elif has yum; then audit_adapt_cmd package_rpm_check yum -C check dependencies; fi
+      else echo "ADAPT_CHECK id=package_manager status=SKIPPED reason=unsupported_manager"; fi
+      echo "ADAPT_NOTE no metadata refresh or package transaction performed; inspect actual installer log for exact failed command"
+      ;;
+    docker)
+      if has docker && [ -S /var/run/docker.sock ]; then
+        audit_adapt_cmd docker_version env -u DOCKER_HOST -u DOCKER_CONTEXT docker -H unix:///var/run/docker.sock version --format '{{.Server.Version}}'
+        audit_adapt_cmd docker_status env -u DOCKER_HOST -u DOCKER_CONTEXT docker -H unix:///var/run/docker.sock ps -a --format '{{.Names}}\t{{.Status}}'
+        audit_adapt_cmd docker_disk env -u DOCKER_HOST -u DOCKER_CONTEXT docker -H unix:///var/run/docker.sock system df
+        if audit_systemd; then audit_adapt_cmd docker_journal journalctl -b -u docker.service -u containerd.service --no-pager -n 35 -o short-iso; fi
+      else echo "ADAPT_CHECK id=docker_local_api status=SKIPPED reason=no_local_socket_or_client"; fi
+      echo "ADAPT_NOTE local API only; registry reachability, image pull, container creation and application installation not tested"
       ;;
     database)
       bin=$(audit_bin /www/server/mysql/bin/mariadb /www/server/mysql/bin/mysql mariadb mysql || true)
@@ -2578,7 +2629,7 @@ audit_adaptive() {
   echo "ADAPT_POLICY mode=$AUDIT_MODE budget=${AUDIT_ADAPT_BUDGET}s command_timeout=${AUDIT_ADAPT_TIMEOUT}s command_cap=$AUDIT_ADAPT_MAX_COMMANDS module_cap=$AUDIT_ADAPT_MAX_MODULES"
   if [ "$AUDIT_MODE" = quick ]; then echo "ADAPT_NOTE quick mode: adaptive phase not executed"; return 0; fi
   while IFS=$'\t' read -r module reason; do
-    [[ "$module" =~ ^(ipc|web|database|resources|disk|network|history|ssh|tls)$ ]] || continue
+    [[ "$module" =~ ^(ipc|web|database|resources|disk|network|history|ssh|tls|packages|docker)$ ]] || continue
     [ -z "${queued[$module]+x}" ] || continue
     queued[$module]=1; queue+=("$module"); reasons+=("$reason")
   done < "$plan"
@@ -2596,7 +2647,7 @@ audit_adaptive() {
     audit_adapt_facts "$AUDIT_TMP/adapt-module" > "$AUDIT_TMP/adapt-facts"
     cat "$AUDIT_TMP/adapt-facts"
     while IFS= read -r entry; do
-      if [[ "$entry" =~ ^ADAPT_TRIGGER[[:space:]]module=(ipc|web|database|resources|disk|network|history|ssh|tls)[[:space:]]reason= ]]; then
+      if [[ "$entry" =~ ^ADAPT_TRIGGER[[:space:]]module=(ipc|web|database|resources|disk|network|history|ssh|tls|packages|docker)[[:space:]]reason= ]]; then
         key="${BASH_REMATCH[1]}"
         [ -z "${queued[$key]+x}" ] || continue
         queued[$key]=1; queue+=("$key"); reasons+=("follow-up from $module: ${entry#*reason=}")
@@ -2626,6 +2677,10 @@ audit_incident_summary() {
     sec ~ /SERVICES \/ AUTOSTART/ && /^SERVICE_FINDING /{services++;if($2~/^(httpd|apache2)\./)apache_bad=1}
     sec ~ /WEB STACK/ && /^SITE RESULT /{sites++;if($0~/=(5[0-9][0-9]|000|ORIGIN_UNKNOWN)([\/ ]|$)|FAILURE|TIMEOUT/||($0~/http=NO_LISTENER/&&$0~/https=NO_LISTENER/)) {badsite++;if(badsite<=5)site[badsite]=$0};if($0~/NOT_CHECKED/)site_skip++}
     sec ~ /WEB STACK/ && /=> NO MATCHING LISTENER|=> NO UNIX SOCKET|=> SOCKET EXISTS BUT NOT LISTENING/ {backends++}
+    sec ~ /PACKAGE MANAGER/ && /^PACKAGE_STATE / {if($0~/status=(needs_review|error|busy)( |$)/){pkg++;if(pkg<=5)pk[pkg]=$0}else if($0~/status=unavailable/)pkg_skip++}
+    sec ~ /PACKAGE MANAGER/ && /^PACKAGE_LOCK / {locks++}
+    sec ~ /^## DOCKER$/ && /^DOCKER_STATE / {docker_state=$0;if($0~/status=(error|timeout)( |$)/)docker_bad=1}
+    sec ~ /^## DOCKER$/ && /^DOCKER_PROBLEMS count=/ {docker_problems=val("count")+0}
     sec ~ /LIVE LOAD/ && /^LIVE_CGROUP / {cg=$0;if(val("cpu_quota_pct")+0>=80||val("mem_working_pct")+0>=85||val("pids_pct")+0>=80)cg_pressure=1;cg_oom=val("oom_kill_total")+0;cg_oom_delta=val("oom_kill_delta")+0}
     sec ~ /LIVE LOAD/ && /^LIVE_CPU / && val("samples")+0>0 {cpu=val("busy_avg")+0;io=val("iowait_avg")+0;steal=val("steal_avg")+0;blocked=val("blocked_avg")+0;cpu_seen=1;cpu_line=$0}
     sec ~ /LIVE LOAD/ && /total.*used.*free.*available/{mem_header=1}
@@ -2670,6 +2725,10 @@ audit_incident_summary() {
         }else if(apache_active||apache_now_active)evidence("ipc_capacity","SERVICES","Apache active in at least one snapshot; do not infer a persistent Apache outage")
         else missing("ipc_capacity","Current service-specific startup error and ownership needed to attribute failure")
       }
+      if(pkg||locks){finding("package_manager","WARNING","observed","Package state needs review or a lock was observed; not proof of a failed installer");for(i=1;i<=pkg&&i<=5;i++)evidence("package_manager","PACKAGE",pk[i]);if(locks)evidence("package_manager","PACKAGE","lock rows=" locks " (may be normal package activity)");missing("package_manager","Check exact installer command, current repository access and package transaction logs")}
+      if(docker_bad||docker_problems){finding("docker_health","WARNING","observed","Local Docker API or reported container state requires attention");if(docker_state!="")evidence("docker_health","DOCKER",docker_state);if(docker_problems)evidence("docker_health","DOCKER","restarting/unhealthy containers=" docker_problems);missing("docker_health","Registry access and successful container creation not tested")}
+      if(pkg_skip)print "DIAG_MISSING packages: package check unavailable or timed out"
+      if(docker_state~/status=unavailable/)print "DIAG_MISSING docker: standard local daemon socket unavailable; rootless/custom endpoint not checked"
       if(services){finding("service_state","HIGH","observed","Service failure/restart loop detected");evidence("service_state","SERVICES","findings=" services)}
       if(backends||badsite){finding("web_health","HIGH","observed","Site/upstream checks require attention; root cause not established");evidence("web_health","WEB","bad site rows=" badsite+0 " missing upstream rows=" backends+0);for(i=1;i<=badsite&&i<=5;i++)evidence("web_health","WEB",site[i]);missing("web_health","Check vhost mapping, backend response, and current application errors")}
       if(cpu_seen&&(cpu>=80||io>=15||steal>=10||blocked>=1)){finding("runtime_pressure","WARNING","observed","Short CPU/IO sample exceeds heuristic threshold");evidence("runtime_pressure","LIVE",cpu_line);missing("runtime_pressure","Compare repeated samples, process metrics and historical workload")}
@@ -2719,7 +2778,7 @@ audit_quick_primary() {
 
 main_audit() {
 audit_detect
-echo "SERVER AUDIT REPORT v4.0.0-beta.4"
+echo "SERVER AUDIT REPORT v4.0.0-beta.5"
 echo "Bash: $BASH_VERSION (mode=$AUDIT_BASH_MODE)"
 echo "HTTP client pinning: $AUDIT_CURL_MODE"
 echo "History: last $AUDIT_HISTORY_DAYS days, current and previous retained boot; target: ${AUDIT_DOMAIN:-auto}; path: ${AUDIT_PATH:-auto}"
@@ -3277,26 +3336,31 @@ DOCKER_LOG_MAX_CONTAINERS=8
 DOCKER_LOG_TAIL_LINES=15
 if has docker; then
   sep "DOCKER"
-  run "docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' | head -n 60"
-  echo "--- Restarting/unhealthy containers logs (до $DOCKER_LOG_MAX_CONTAINERS контейнеров, последние $DOCKER_LOG_TAIL_LINES строк каждый) ---"
-  PROBLEM_CONTAINERS=$( { docker ps -a --filter "status=restarting" --format '{{.Names}}'; docker ps --filter "health=unhealthy" --format '{{.Names}}'; } 2>/dev/null | sed '/^$/d' | sort -u)
-  PROBLEM_TOTAL=$(printf '%s\n' "$PROBLEM_CONTAINERS" | grep -c . || true)
-  if [ "$PROBLEM_TOTAL" -gt 0 ]; then
-    printf '%s\n' "$PROBLEM_CONTAINERS" | head -n "$DOCKER_LOG_MAX_CONTAINERS" | while IFS= read -r c; do
-      [ -z "$c" ] && continue
-      echo "[$c]"
-      # uniq схлопывает подряд идущие ПОЛНОСТЬЮ одинаковые строки — не спасает
-      # от спама с разными таймстампами, но границу по числу строк держит tail.
-      docker logs --tail "$DOCKER_LOG_TAIL_LINES" "$c" 2>&1 | uniq
-      echo
-    done
-    if [ "$PROBLEM_TOTAL" -gt "$DOCKER_LOG_MAX_CONTAINERS" ]; then
-      echo "... и ещё $((PROBLEM_TOTAL - DOCKER_LOG_MAX_CONTAINERS)) проблемных контейнер(ов) — логи не показаны, чтобы не раздувать отчёт. Проверьте вручную: docker logs <имя>"
+  if [ -S /var/run/docker.sock ]; then
+    # Always inspect this server's system daemon, never a remote Docker context.
+    DOCKER_ROWS=$(audit_cmd env -u DOCKER_HOST -u DOCKER_CONTEXT docker -H unix:///var/run/docker.sock ps -a --format '{{.Names}}\t{{.Status}}\t{{.Ports}}' 2>&1)
+    DOCKER_RC=$?
+    if [ "$DOCKER_RC" = 0 ]; then
+      echo "DOCKER_STATE check=local_api status=ok"
+      printf 'NAMES\tSTATUS\tPORTS\n'
+      printf '%s\n' "$DOCKER_ROWS" | head -n 60
+      PROBLEM_CONTAINERS=$(printf '%s\n' "$DOCKER_ROWS" | awk -F '\t' '$2~/^Restarting|\(unhealthy\)/ && $1~/^[A-Za-z0-9][A-Za-z0-9_.-]*$/{print $1}')
+      PROBLEM_TOTAL=$(printf '%s\n' "$PROBLEM_CONTAINERS" | grep -c . || true)
+      echo "DOCKER_PROBLEMS count=$PROBLEM_TOTAL"
+      if [ "$PROBLEM_TOTAL" -gt 0 ]; then
+        printf '%s\n' "$PROBLEM_CONTAINERS" | head -n "$DOCKER_LOG_MAX_CONTAINERS" | while IFS= read -r c; do
+          echo "[$c]"
+          audit_cmd env -u DOCKER_HOST -u DOCKER_CONTEXT docker -H unix:///var/run/docker.sock logs --tail "$DOCKER_LOG_TAIL_LINES" "$c" 2>&1 | cut -c1-1000 | uniq
+        done
+      fi
+      audit_exec env -u DOCKER_HOST -u DOCKER_CONTEXT docker -H unix:///var/run/docker.sock system df
+    else
+      if [ "$DOCKER_RC" = 124 ] || [ "$DOCKER_RC" = 137 ]; then echo "DOCKER_STATE check=local_api status=timeout"
+      else echo "DOCKER_STATE check=local_api status=error"; fi
+      printf '%s\n' "$DOCKER_ROWS" | head -n 12
     fi
-  else
-    echo "Нет контейнеров в состоянии restarting/unhealthy."
-  fi
-  run "docker system df"
+  else echo "DOCKER_STATE check=local_api status=unavailable reason=no_standard_socket"; fi
+  echo "DOCKER_NOTE local API status does not establish image registry, container runtime or application health"
 fi
 
 # ---------- 14. SSL-СЕРТИФИКАТЫ ----------
@@ -3316,9 +3380,9 @@ if has wg; then
   # redact_file ниже дополнительно подчищает эти строки на случай нестандартной сборки wg.
   run "wg show all"
 fi
-if has docker && docker ps --format '{{.Names}}' 2>/dev/null | grep -qiE 'mtproxy|3x-ui|hysteria|teamspeak'; then
+if [ "${DOCKER_RC:-1}" = 0 ] && printf '%s\n' "${DOCKER_ROWS:-}" | grep -qiE 'mtproxy|3x-ui|hysteria|teamspeak'; then
   sep "PROXY / GAME CONTAINERS (mtproxy/3x-ui/hysteria/teamspeak)"
-  docker ps --format '{{.Names}}\t{{.Status}}' | grep -iE 'mtproxy|3x-ui|hysteria|teamspeak'
+  printf '%s\n' "$DOCKER_ROWS" | grep -iE 'mtproxy|3x-ui|hysteria|teamspeak'
 fi
 
 # ---------- 16. CRON ----------
@@ -3642,6 +3706,7 @@ paste_prepare() {
       if(t ~ /^DIAG_(FINDING|EVIDENCE|MISSING|COVERAGE|POLICY|NOTE|LINK) /){add(t,10);next}
       if(t ~ /^ADAPT_(PLAN|MODULE|CHECK|TOTAL|POLICY|FACT|TRIGGER) /){add(t,9);next}
       if(t ~ /^ADAPT_COMMAND /){add(t,7);next}
+      if(t ~ /^(PACKAGE_STATE|PACKAGE_LOCK|PACKAGE_NOTE|DOCKER_STATE|DOCKER_PROBLEMS|DOCKER_NOTE) /){add(t,9);next}
       if(t ~ /^SERVICE_FINDING /){add(t,10);next}
       if(t ~ /^SYSLOG /){add(t,7);next}
       if(t ~ /^(IPC_SEM_OWNER|IPC_OWNER_NAME) /){add(t,8);next}
