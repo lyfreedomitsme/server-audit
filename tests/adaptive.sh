@@ -11,6 +11,27 @@ set -e
 fail(){ echo "FAIL: $*" >&2; exit 1; }
 contains(){ grep -Fq -- "$2" <<< "$1" || fail "missing '$2'"; }
 absent(){ if grep -Fq -- "$2" <<< "$1"; then fail "unexpected '$2'"; fi; }
+# Deterministic cgroup quota utilization and working-set/PID arithmetic.
+cg=$(audit_cgroup_summary <<'FIXTURE'
+CGROUP_SAMPLE time=10.00 quota=100000 period=100000 usage_usec=1000000 throttled=10 memory_current=230686720 memory_max=268435456 inactive_file=20971520 pids_current=10 pids_max=128
+CGROUP_SAMPLE time=14.00 quota=100000 period=100000 usage_usec=4900000 throttled=50 memory_current=230686720 memory_max=268435456 inactive_file=20971520 pids_current=108 pids_max=128
+FIXTURE
+)
+contains "$cg" 'cpu_quota_pct=97.5'
+contains "$cg" 'mem_working_pct=78.1'
+contains "$cg" 'pids_pct=84.4'
+contains "$cg" 'throttle_events_delta=40'
+cg=$(audit_cgroup_summary <<'FIXTURE'
+CGROUP_SAMPLE time=10.00 quota=max period=100000 usage_usec=1000000 throttled=10 memory_current=500 memory_max=max inactive_file=100 pids_current=2 pids_max=max
+CGROUP_SAMPLE time=14.00 quota=max period=100000 usage_usec=4900000 throttled=50 memory_current=500 memory_max=max inactive_file=100 pids_current=2 pids_max=max
+FIXTURE
+)
+contains "$cg" 'cpu_quota_pct=unknown mem_working_pct=unknown pids_pct=unknown'
+AUDIT_MODE=auto
+AUDIT_FOCUS=
+printf '%s\n' '## INCIDENT — LIVE LOAD / DATABASE CONTENTION' 'LIVE_CGROUP cpu_quota_pct=97.5 mem_working_pct=78.1 pids_pct=84.4 throttle_events_delta=40' > "$tmp/cgroup"
+contains "$(audit_incident_plan "$tmp/cgroup")" $'resources\t'
+contains "$(audit_incident_summary "$tmp/cgroup" 0)" 'id=cgroup_pressure'
 AUDIT_MODE=auto
 AUDIT_FOCUS=
 cat > "$tmp/incident" <<'FIXTURE'
