@@ -674,25 +674,17 @@ audit_ipc_pressure() {
 }
 audit_disk_pressure() {
   sep "INCIDENT — STORAGE / MEMORY PRESSURE"
-  df -P 2>&1 | awk 'NR==1 {print;next} $5+0>=90 {print "[!] filesystem >=90%:",$0}'
-  df -Pi 2>&1 | awk 'NR==1 {print;next} $5+0>=80 {print "[!] inode usage >=80%:",$0}'
+  audit_cmd df -l -P 2>&1 | awk 'NR==1 {print;next} $5+0>=90 {print "[!] filesystem >=90%:",$0}'
+  audit_cmd df -l -Pi 2>&1 | awk 'NR==1 {print;next} $5+0>=80 {print "[!] inode usage >=80%:",$0}'
   if [ -r /proc/pressure/memory ]; then audit_exec cat /proc/pressure/memory; fi
   if [ -r /proc/pressure/io ]; then audit_exec cat /proc/pressure/io; fi
   audit_exec free -h
   audit_exec df -h /
   echo "--- RSS by process name (sum may double-count shared memory) ---"
   ps -eo comm=,rss= | awk '{n[$1]++; r[$1]+=$2} END{for(k in n)printf "%10.1f MiB %5d %s\n",r[k]/1024,n[k],k}' | sort -nr | head -n 20
-  if [ "${DEEP_DISK:-0}" = 1 ] || df -P / /www /var 2>/dev/null | awk 'NR>1&&$5+0>=90{found=1} END{exit !found}' || df -Pi / /www /var 2>/dev/null | awk 'NR>1&&$5+0>=80{found=1} END{exit !found}'; then
-    local d
-    echo "--- bounded du (same filesystem, low priority; partial if timeout) ---"
-    for d in / /www /www/server /www/server/nginx/proxy_cache_dir /www/wwwroot /var /var/log; do
-      [ -d "$d" ] || continue
-      echo "[$d]"
-      audit_cmd nice -n 19 du -xhd1 "$d" 2>&1 | sort -hr | head -n 12
-      local rc=${PIPESTATUS[0]}
-      [ "$rc" -eq 0 ] || echo "[!] du incomplete (exit=$rc)"
-    done
-  fi
+  # Deep directory traversal belongs to the bounded adaptive disk module.
+  if [ "${DEEP_DISK:-0}" = 1 ]; then echo "DISK_DEEP_REQUEST explicit DEEP_DISK=1"; fi
+  echo "Directory scans deferred to the adaptive phase; no duplicate traversal."
 }
 audit_local_port_status() {
   # For a local endpoint: exact port and matching IPv4/IPv6/wildcard listener.
@@ -1696,9 +1688,52 @@ audit_access_sample() {
 }
 
 # ---------- Current pressure (bounded; no SQL text or config secrets) ----------
+# cgroup v2: report this process's visible cgroup, not the host totals.
+# Ancestor limits may be tighter; do not infer availability from an unknown
+# mount or a v1 hierarchy. memory working set is an approximation.
+audit_cgroup_snapshot() {
+  local rel dir
+  rel=$(awk -F: '$1=="0"&&$2==""{print $3;exit}' /proc/self/cgroup 2>/dev/null)
+  [[ "$rel" == /* && "$rel" != *..* ]] || return 0
+  dir="/sys/fs/cgroup$rel"
+  [ -r "$dir/cgroup.controllers" ] || return 0
+  awk -v d="$dir" '
+    function first(file, x){if((getline x < file)>0){close(file);return x}close(file);return "-"}
+    function metric(file,key, x,a){while((getline x < file)>0){split(x,a," ");if(a[1]==key){close(file);return a[2]}}close(file);return "-"}
+    BEGIN {
+      split(first(d "/cpu.max"),cpu," ");q=cpu[1];p=cpu[2]
+      split(first("/proc/uptime"),t," ")
+      u=metric(d "/cpu.stat","usage_usec");th=metric(d "/cpu.stat","nr_throttled")
+      mc=first(d "/memory.current");ml=first(d "/memory.max");cache=metric(d "/memory.stat","inactive_file")
+      pc=first(d "/pids.current");pl=first(d "/pids.max")
+      if(q!="max"&&q~/^[0-9]+$/&&p+0>0 || ml~/^[0-9]+$/ || pl~/^[0-9]+$/)
+        printf "CGROUP_SAMPLE time=%s quota=%s period=%s usage_usec=%s throttled=%s memory_current=%s memory_max=%s inactive_file=%s pids_current=%s pids_max=%s\n",t[1],q,p,u,th,mc,ml,cache,pc,pl
+    }'
+}
+audit_cgroup_summary() {
+  awk '
+    function val(key, i,a){for(i=1;i<=NF;i++){split($i,a,"=");if(a[1]==key)return a[2]}return ""}
+    function num(x){return x~/^[0-9]+([.][0-9]+)?$/}
+    /^CGROUP_SAMPLE /{
+      t=val("time");q=val("quota");p=val("period");u=val("usage_usec");th=val("throttled")
+      m=val("memory_current");ml=val("memory_max");c=val("inactive_file");pc=val("pids_current");pl=val("pids_max")
+      if(++n==1){bt=t;bu=u;bq=q;bp=p;bth=th}
+    }
+    END{
+      if(!n)exit
+      cpu="unknown";mem="unknown";pid="unknown";delta="unknown"
+      if(n>=2&&num(t)&&num(bt)&&t-bt>=0.5&&num(q)&&q>0&&num(p)&&p>0&&q==bq&&p==bp&&num(u)&&num(bu)&&u>=bu)
+        cpu=sprintf("%.1f",100*(u-bu)/((t-bt)*1000000*q/p))
+      if(n>=2&&num(th)&&num(bth)&&th>=bth)delta=sprintf("%.0f",th-bth)
+      if(num(m)&&num(ml)&&ml>0&&num(c))mem=sprintf("%.1f",100*(m>c?m-c:0)/ml)
+      if(num(pc)&&num(pl)&&pl>0)pid=sprintf("%.1f",100*pc/pl)
+      printf "LIVE_CGROUP cpu_quota_pct=%s mem_working_pct=%s pids_pct=%s throttle_events_delta=%s (visible cgroup v2; memory working set approx; ancestor limits may differ)\n",cpu,mem,pid,delta
+    }'
+}
 audit_runtime_pressure() {
   sep "INCIDENT — LIVE LOAD / DATABASE CONTENTION"
-  local cores load snapshot rc bin sql
+  local cores load snapshot rc bin sql cg_before cg_after
+  cg_before=$(audit_cgroup_snapshot)
   cores=$(nproc 2>/dev/null || echo unknown)
   load=$(cat /proc/loadavg 2>/dev/null || true)
   printf 'LOAD_SNAPSHOT vcpu=%s loadavg=%s\n' "$cores" "$load"
@@ -1717,6 +1752,11 @@ audit_runtime_pressure() {
           else print "LIVE_CPU unavailable (unexpected vmstat format)"}'
     else echo "[!] vmstat unavailable (exit=$rc)"; fi
   else echo "LIVE_CPU unavailable (vmstat missing)"; fi
+  cg_after=$(audit_cgroup_snapshot)
+  if [ -n "$cg_before" ] && [ -n "$cg_after" ]; then
+    printf '%s\n%s\n' "$cg_before" "$cg_after"
+    printf '%s\n%s\n' "$cg_before" "$cg_after" | audit_cgroup_summary
+  fi
   if has free; then audit_cmd free -m; fi
   if has ss; then audit_cmd ss -s; fi
   echo "--- process snapshot (CPU is lifetime average, not instantaneous) ---"
@@ -2193,6 +2233,7 @@ audit_incident_plan() {
       if($2~/^(ssh|sshd)\./)add("ssh","SSH service failure")
       add("history","service failure or restart loop")
     }
+    sec ~ /LIVE LOAD/ && /^LIVE_CGROUP / {if(val("cpu_quota_pct")+0>=80||val("mem_working_pct")+0>=85||val("pids_pct")+0>=80){add("resources","visible cgroup CPU/memory/PID pressure");add("history","compare pressure with retained history")}}
     sec ~ /LIVE LOAD/ && /^LIVE_CPU /{
       if(val("busy_avg")+0>=80||val("iowait_avg")+0>=15||val("steal_avg")+0>=10||val("blocked_avg")+0>=1){add("resources","CPU, IO or steal pressure");add("history","compare pressure with retained history")}
     }
@@ -2204,6 +2245,7 @@ audit_incident_plan() {
     sec ~ /WEB STACK/ && /^SITE RESULT / && $0~/TLS_FAILURE/ {add("tls","TLS probe failure")}
     sec ~ /CONTROL PANEL/ && /^PANEL / && $0~/\[TIMEOUT\]|\[CONNECT FAILURE\]|HTTP 5[0-9][0-9]/ {add("web","management panel response failure")}
     sec ~ /CONTROL PANEL/ && /^PANEL / && $0~/\[TLS FAILURE\]/ {add("tls","panel TLS probe failure")}
+    sec ~ /STORAGE \/ MEMORY/ && /^DISK_DEEP_REQUEST / {add("disk","explicit DEEP_DISK=1")}
     sec ~ /STORAGE \/ MEMORY|DISK \/ INODES/ && /^\[!\] (filesystem|inode usage)/ {add("disk","filesystem or inode pressure")}
     sec ~ /STORAGE \/ MEMORY|DISK \/ INODES/ && $1~/^\// && $5~/^[0-9]+%$/ && $5+0>=90 {add("disk","filesystem usage >=90%")}
     sec ~ /BOOT HISTORY/ && /Out of memory: Killed process|oom-kill|nf_conntrack.*table full/ {if($0~/conntrack/)add("network","historical conntrack saturation");else add("resources","historical OOM signal");add("history","retained kernel error")}
@@ -2284,15 +2326,15 @@ audit_adapt_module() {
       audit_adapt_cmd file_handles cat /proc/sys/fs/file-nr
       ;;
     disk)
-      audit_adapt_cmd disk_blocks df -P
-      audit_adapt_cmd disk_inodes df -Pi
+      audit_adapt_cmd disk_blocks df -l -P
+      audit_adapt_cmd disk_inodes df -l -Pi
       # Only metadata for deleted open files, not paths or process arguments.
       audit_adapt_cmd deleted_open lsof -nP -a +L1 -Fpcfs
       # Potentially expensive scans run at reduced priority and under deadline.
-      for f in /var /home /www; do
+      for f in /var /home /www /root; do
         [ -d "$f" ] || continue
-        audit_adapt_cmd disk_top bash -c 'set -o pipefail; nice -n 19 du -x -d1 "$1" | sort -nr | head -n 25' bash "$f"
-        audit_adapt_cmd inode_top bash -c 'set -o pipefail; nice -n 19 du --inodes -x -d1 "$1" | sort -nr | head -n 25' bash "$f"
+        audit_adapt_cmd disk_top bash -c 'set -o pipefail; if command -v ionice >/dev/null 2>&1; then ionice -c3 nice -n 19 du -x -d1 "$1"; else nice -n 19 du -x -d1 "$1"; fi | sort -nr | sed -n "1,25p"' bash "$f"
+        audit_adapt_cmd inode_top bash -c 'set -o pipefail; if command -v ionice >/dev/null 2>&1; then ionice -c3 nice -n 19 du --inodes -x -d1 "$1"; else nice -n 19 du --inodes -x -d1 "$1"; fi | sort -nr | sed -n "1,25p"' bash "$f"
       done
       ;;
     network)
@@ -2485,6 +2527,7 @@ audit_incident_summary() {
     sec ~ /SERVICES \/ AUTOSTART/ && /^SERVICE_FINDING /{services++;if($2~/^(httpd|apache2)\./)apache_bad=1}
     sec ~ /WEB STACK/ && /^SITE RESULT /{sites++;if($0~/=(5[0-9][0-9]|000|NO_LISTENER|ORIGIN_UNKNOWN)([\/ ]|$)|FAILURE|TIMEOUT/) {badsite++;if(badsite<=5)site[badsite]=$0};if($0~/NOT_CHECKED/)site_skip++}
     sec ~ /WEB STACK/ && /=> NO MATCHING LISTENER|=> NO UNIX SOCKET|=> SOCKET EXISTS BUT NOT LISTENING/ {backends++}
+    sec ~ /LIVE LOAD/ && /^LIVE_CGROUP / {cg=$0;if(val("cpu_quota_pct")+0>=80||val("mem_working_pct")+0>=85||val("pids_pct")+0>=80)cg_pressure=1}
     sec ~ /LIVE LOAD/ && /^LIVE_CPU / && val("samples")+0>0 {cpu=val("busy_avg")+0;io=val("iowait_avg")+0;steal=val("steal_avg")+0;blocked=val("blocked_avg")+0;cpu_seen=1;cpu_line=$0}
     sec ~ /LIVE LOAD/ && /total.*used.*free.*available/{mem_header=1}
     sec ~ /LIVE LOAD/ && /^Mem:/ && mem_header && NF>=7 && $2>0 && $NF~/^[0-9]+$/ {mem_seen=1;mem_pct=100*$NF/$2;mem_line=$0}
@@ -2530,6 +2573,7 @@ audit_incident_summary() {
       if(services){finding("service_state","HIGH","observed","Service failure/restart loop detected");evidence("service_state","SERVICES","findings=" services)}
       if(backends||badsite){finding("web_health","HIGH","observed","Site/upstream checks require attention; root cause not established");evidence("web_health","WEB","bad site rows=" badsite+0 " missing upstream rows=" backends+0);for(i=1;i<=badsite&&i<=5;i++)evidence("web_health","WEB",site[i]);missing("web_health","Check vhost mapping, backend response, and current application errors")}
       if(cpu_seen&&(cpu>=80||io>=15||steal>=10||blocked>=1)){finding("runtime_pressure","WARNING","observed","Short CPU/IO sample exceeds heuristic threshold");evidence("runtime_pressure","LIVE",cpu_line);missing("runtime_pressure","Compare repeated samples, process metrics and historical workload")}
+      if(cg_pressure){finding("cgroup_pressure","WARNING","observed","Visible cgroup CPU quota, memory working set or PID utilization exceeds threshold");evidence("cgroup_pressure","LIVE",cg);missing("cgroup_pressure","Compare repeated samples and ancestor limits; host totals alone do not describe VPS limits")}
       if(mem_seen&&mem_pct<10){finding("memory_pressure","WARNING","observed","Available memory below 10 percent in primary sample");evidence("memory_pressure","LIVE",mem_line);missing("memory_pressure","Compare memory pressure over time and cgroup/service limits; no automatic SWAP changes")}
       if(dbwait||db_now+0>0||lock_rows>0){finding("database_waits","WARNING","hypothesis","Database wait states/lock rows observed; not proof of cause of site failure");for(i=1;i<=dbwait&&i<=3;i++)evidence("database_waits","LIVE",db[i]);if(db_now!="")evidence("database_waits","ADAPTIVE","current InnoDB row lock waits=" db_now);if(lock_seen)evidence("database_waits","ADAPTIVE","lock wait table rows=" lock_rows+0);missing("database_waits","Correlate current lock counts with affected application and timing")}
       if(worker_samples){finding("web_worker_capacity","WARNING","historical","Worker-capacity signals in bounded web logs");evidence("web_worker_capacity","ADAPTIVE","sampled lines=" worker_samples);missing("web_worker_capacity","Current pool/worker counts and timestamps needed to attribute outage")}
@@ -2564,8 +2608,8 @@ audit_quick_primary() {
     done
   fi
   sep "INCIDENT — STORAGE / MEMORY PRESSURE"
-  df -P 2>&1 | awk 'NR==1{print;next}$5+0>=90{print "[!] filesystem >=90%:",$0}'
-  df -Pi 2>&1 | awk 'NR==1{print;next}$5+0>=80{print "[!] inode usage >=80%:",$0}'
+  audit_cmd df -l -P 2>&1 | awk 'NR==1{print;next}$5+0>=90{print "[!] filesystem >=90%:",$0}'
+  audit_cmd df -l -Pi 2>&1 | awk 'NR==1{print;next}$5+0>=80{print "[!] inode usage >=80%:",$0}'
   audit_exec df -h /
   sep "NETWORK — LOCAL PORTS / FIREWALL"
   audit_exec ss -lntp
@@ -2574,7 +2618,7 @@ audit_quick_primary() {
 
 main_audit() {
 audit_detect
-echo "SERVER AUDIT REPORT v4.0.0-beta.1"
+echo "SERVER AUDIT REPORT v4.0.0-beta.2"
 echo "Bash: $BASH_VERSION (mode=$AUDIT_BASH_MODE)"
 echo "HTTP client pinning: $AUDIT_CURL_MODE"
 echo "History: last $AUDIT_HISTORY_DAYS days, current and previous retained boot; target: ${AUDIT_DOMAIN:-auto}; path: ${AUDIT_PATH:-auto}"
@@ -2750,17 +2794,17 @@ echo
 
 # ---------- 3. ДИСК / INODE / LVM ----------
 sep "DISK / INODES"
-run "df -hT"
+run "df -lhT"
 
 echo "--- Занятость диска (предупреждение при >= 90%) ---"
-df -P 2>/dev/null | awk 'NR>1 && $1 !~ /^(tmpfs|devtmpfs|overlay|shm)$/ {
+audit_cmd df -l -P 2>/dev/null | awk 'NR>1 && $1 !~ /^(tmpfs|devtmpfs|overlay|shm)$/ {
   pct = $5; sub(/%/, "", pct);
   printf "%-6s%% %-20s %s\n", pct, $6, $1
   if (pct+0 >= 90) print "[!] ВНИМАНИЕ: " $6 " занято на " pct "% (" $1 ")"
 }'
 echo
 
-run "df -i"
+run "df -li"
 if has lvs; then run "lvs"; run "vgs"; run "pvs"; fi
 if has lsblk; then run "lsblk -f"; fi
 
@@ -3463,7 +3507,7 @@ paste_prepare() {
           if(t ~ /^--- /)flush_traffic()
         }
       }
-      if(t ~ /^(LIVE_CPU|LOAD_SNAPSHOT|DB_ACTIVITY|IPC_SEM|IPC_FINDING|IPC_LOG|KERNEL_LIMIT|KERNEL_FINDING) /){add(t,10);next}
+      if(t ~ /^(LIVE_CPU|LIVE_CGROUP|CGROUP_SAMPLE|LOAD_SNAPSHOT|DB_ACTIVITY|IPC_SEM|IPC_FINDING|IPC_LOG|KERNEL_LIMIT|KERNEL_FINDING) /){add(t,10);next}
       if(t ~ /^DIAG_(FINDING|EVIDENCE|MISSING|COVERAGE|POLICY|NOTE|LINK) /){add(t,10);next}
       if(t ~ /^ADAPT_(PLAN|MODULE|CHECK|TOTAL|POLICY|FACT|TRIGGER) /){add(t,9);next}
       if(t ~ /^ADAPT_COMMAND /){add(t,7);next}
