@@ -2354,8 +2354,11 @@ audit_disk_scan_targets() {
       (("${#candidates[@]}">=4)) && break
     done < <(awk '
       /^## /{sec=$0}
-      sec~/STORAGE \/ MEMORY/ && /^\[!\] (filesystem|inode usage)/ && $8~/^[0-9]+%$/ && $9~/^\// {
-        p=$0;for(i=1;i<=8;i++)sub(/^[[:space:]]*[^[:space:]]+[[:space:]]*/,"",p)
+      sec~/STORAGE \/ MEMORY/ && /^\[!\] (filesystem|inode usage) >=[0-9]+%:/ {
+        p=$0;sub(/^\[!\] (filesystem|inode usage) >=[0-9]+%:[[:space:]]*/,"",p)
+        split(p,a,/[[:space:]]+/)
+        if(a[5]!~/^[0-9]+%$/ || a[6]!~/^\//)next
+        for(i=1;i<=5;i++)sub(/^[[:space:]]*[^[:space:]]+[[:space:]]*/,"",p)
         if(!seen[p]++)print p
       }' "$report")
   fi
