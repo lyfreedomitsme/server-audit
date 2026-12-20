@@ -2330,6 +2330,31 @@ audit_adapt_cmd() {
   return 0
 }
 
+# Reuse the primary local-df evidence to prioritize pressured mountpoints.
+# Paths are arguments only, never shell code. Skip non-directories/bind files.
+audit_disk_scan_targets() {
+  local report="$1" path
+  local -a candidates=()
+  if [ -r "$report" ]; then
+    while IFS= read -r path; do
+      [[ "$path" == /* && "$path" != *$'\r'* && "$path" != *\\* ]] || continue
+      [ -d "$path" ] && [ ! -L "$path" ] || continue
+      if has mountpoint && ! audit_cmd mountpoint -q -- "$path"; then continue; fi
+      candidates+=("$path")
+      (("${#candidates[@]}">=4)) && break
+    done < <(awk '
+      /^## /{sec=$0}
+      sec~/STORAGE \/ MEMORY/ && /^\[!\] (filesystem|inode usage)/ && $8~/^[0-9]+%$/ && $9~/^\// {
+        p=$0;for(i=1;i<=8;i++)sub(/^[[:space:]]*[^[:space:]]+[[:space:]]*/,"",p)
+        if(!seen[p]++)print p
+      }' "$report")
+  fi
+  if (("${#candidates[@]}"==0)); then
+    printf '%s\n' /var /home /www /root
+  else
+    printf '%s\n' "${candidates[@]}"
+  fi
+}
 audit_adapt_module() {
   local module="$1" f bin day file tls_domain tls_port
   case "$module" in
@@ -2391,11 +2416,11 @@ audit_adapt_module() {
       # Only metadata for deleted open files, not paths or process arguments.
       audit_adapt_cmd deleted_open lsof -nP -a +L1 -Fpcfs
       # Potentially expensive scans run at reduced priority and under deadline.
-      for f in /var /home /www /root; do
+      while IFS= read -r f; do
         [ -d "$f" ] || continue
         audit_adapt_cmd disk_top bash -c 'set -o pipefail; if command -v ionice >/dev/null 2>&1; then ionice -c3 nice -n 19 du -x -d1 "$1"; else nice -n 19 du -x -d1 "$1"; fi | sort -nr | sed -n "1,25p"' bash "$f"
         audit_adapt_cmd inode_top bash -c 'set -o pipefail; if command -v ionice >/dev/null 2>&1; then ionice -c3 nice -n 19 du --inodes -x -d1 "$1"; else nice -n 19 du --inodes -x -d1 "$1"; fi | sort -nr | sed -n "1,25p"' bash "$f"
-      done
+      done < <(audit_disk_scan_targets "${AUDIT_ADAPT_PRIMARY:-/dev/null}")
       ;;
     network)
       audit_adapt_cmd net_interfaces ip -s link
