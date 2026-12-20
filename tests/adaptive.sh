@@ -243,3 +243,32 @@ contains "$(audit_incident_summary "$tmp/oom" 0)" 'id=cgroup_oom severity=WARNIN
 sed 's/oom_kill_delta=0/oom_kill_delta=1/' "$tmp/oom" > "$tmp/oom-now"
 contains "$(audit_incident_summary "$tmp/oom-now" 0)" 'id=cgroup_oom severity=CRITICAL confidence=observed'
 echo "PASS: v1 controller fixtures, OOM semantics, HTTP-only and DB false-positive guards"
+
+
+# No timeout must never cause unbounded execution of an audit command.
+(
+  has(){ [ "$1" != timeout ] && command -v "$1" >/dev/null 2>&1; }
+  if audit_cmd bash -c 'echo UNEXPECTED_EXECUTION' > "$tmp/no-timeout.out" 2>&1; then fail 'audit_cmd without timeout returned success'; fi
+  absent "$(cat "$tmp/no-timeout.out")" 'UNEXPECTED_EXECUTION'
+  contains "$(cat "$tmp/no-timeout.out")" 'timeout unavailable'
+  AUDIT_ADAPT_DEADLINE=$((SECONDS+10))
+  AUDIT_ADAPT_COUNT=0
+  contains "$(audit_adapt_cmd no_timeout bash -c 'echo UNEXPECTED_EXECUTION')" 'status=SKIPPED reason=no_timeout'
+)
+# Test the production command executor with an empty stdin. It must not
+# consume the remainder of an adaptive module's input/plan.
+(
+  AUDIT_ADAPT_DEADLINE=$((SECONDS+10))
+  AUDIT_ADAPT_COUNT=0
+  AUDIT_ADAPT_MAX_COMMANDS=5
+  AUDIT_ADAPT_TIMEOUT=2
+  out=$(audit_adapt_cmd stdin_test bash -c 'if read -r line; then echo UNEXPECTED_INPUT; else echo INPUT_CLOSED; fi' <<< 'reserved-plan-line')
+  contains "$out" 'ADAPT_DATA INPUT_CLOSED'
+  absent "$out" 'UNEXPECTED_INPUT'
+  contains "$out" 'status=OK'
+  out=$(audit_adapt_cmd missing_tool __audit_nonexistent_fixture__)
+  contains "$out" 'status=SKIPPED reason=missing_tool'
+  out=$(audit_adapt_cmd failing_command bash -c 'exit 42')
+  contains "$out" 'status=ERROR exit=42'
+)
+echo 'PASS: missing timeout, missing tool, failing command and stdin isolation'
