@@ -5,13 +5,56 @@ Bash-скрипт без установки обязательных завис�
 состояние, историю инцидентов и факты для разбора инженером или нейросетью.
 Проверки в первую очередь диагностические, **не исправляют сервер автоматически**.
 
-## Быстрый запуск
+## Быстрый запуск — две версии
+
+| Версия | Ветка | Назначение |
+|---|---|---|
+| **v3.7.0 (стабильная)** | [main](https://github.com/lyfreedomitsme/server-audit/tree/main) | Основная рабочая версия |
+| **v4.0.0-beta (экспериментальная)** | [develop/v4.0.0](https://github.com/lyfreedomitsme/server-audit/tree/develop/v4.0.0) | Тестирование адаптивного диагностического движка |
+
+### 1. Стабильная версия — основной рабочий запуск
 
 На сервере от root:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/main/server_audit.sh | bash
 ```
+
+### 2. Экспериментальная версия v4.0.0-beta — тестовый запуск
+
+На сервере от root:
+
+```bash
+curl -fsSL "https://raw.githubusercontent.com/lyfreedomitsme/server-audit/develop/v4.0.0/server_audit.sh?v=$(date +%s)" -o /tmp/server_audit_v4.sh && bash -n /tmp/server_audit_v4.sh && bash /tmp/server_audit_v4.sh
+```
+
+По умолчанию используется режим AUTO: полный первичный аудит, адаптивные проверки, сводка гипотез и исходные доказательства. Стабильная версия не заменяется.
+
+Короткий запуск без сохранения скрипта:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/develop/v4.0.0/server_audit.sh | bash
+```
+
+Другие режимы экспериментальной версии (после скачивания):
+
+```bash
+PASTE=0 AUDIT_MODE=quick bash /tmp/server_audit_v4.sh
+PASTE=0 AUDIT_MODE=auto bash /tmp/server_audit_v4.sh
+PASTE=0 AUDIT_MODE=deep bash /tmp/server_audit_v4.sh
+```
+
+Проверка конкретного сайта:
+
+```bash
+PASTE=0 AUDIT_DOMAIN=example.com bash /tmp/server_audit_v4.sh
+```
+
+**Важно:** экспериментальная ветка ещё проходит проверку. Для обычной работы используйте main. Обе версии диагностические, без автоматического исправления сервера. Для тестов без внешней публикации задавайте `PASTE=0`. Публикация Termbin публичная; перед передачей отчёта проверяйте его на чувствительные данные.
+
+[Документация экспериментальной версии](https://github.com/lyfreedomitsme/server-audit/tree/develop/v4.0.0#readme) · [Результаты CI](https://github.com/lyfreedomitsme/server-audit/actions)
+
+### Дополнительные способы запуска стабильной версии
 
 Если вы уже знаете проблемный домен, приоритетно проверяйте его:
 
