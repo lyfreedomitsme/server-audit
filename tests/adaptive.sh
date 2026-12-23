@@ -318,7 +318,8 @@ LOG
 contains "$app_log" 'category=database_global_packet_denied count=2'
 contains "$app_log" 'component=wordpress-plugins/wpvivid-backuprestore'
 contains "$app_log" 'category=database_auth count=1'
-absent "$app_log" '33554432'
+contains "$app_log" 'APP_DB_PACKET domain=site.test requested_max_bytes=33554432'
+absent "$app_log" 'SET GLOBAL max_allowed_packet=33554432'
 absent "$app_log" 'dbuser'
 {
   printf '%s\n' '## INCIDENT — CONTROL PANEL / HTTP API / TLS' \
@@ -330,6 +331,7 @@ absent "$app_log" 'dbuser'
     'APP_SUMMARY automatic WordPress route probes=5 skipped by app-site cap=7; explicit target prioritized; no login POSTs' \
     '## INCIDENT — WEB / PHP / DB ERROR LOGS'
   printf '%s\n' "$app_log"
+  printf '%s\n' '## INCIDENT — ADAPTIVE DIAGNOSTICS' 'ADAPT_FACT db_max_allowed_packet=16777216'
 } > "$tmp/app-restore"
 out=$(audit_incident_summary "$tmp/app-restore" 0)
 contains "$out" 'id=panel_tls_verification severity=WARNING confidence=observed'
@@ -340,6 +342,11 @@ contains "$out" 'id=database_global_packet_denied severity=WARNING confidence=hi
 contains "$out" 'domain=site.test category=database_global_packet_denied sampled_lines=2'
 contains "$out" 'id=wordpress_rest_routing'
 contains "$out" 'app_routes_skipped_by_cap=7'
+contains "$out" 'sampled requested maximum bytes=33554432'
+contains "$out" 'current global max_allowed_packet bytes=16777216'
+contains "$out" 'current limit below sampled requested maximum'
+printf '%s\n' 'ADAPT_COMMAND id=db_limits: fixture' 'ADAPT_DATA max_allowed_packet 16777216' 'ADAPT_CHECK id=db_limits status=OK' > "$tmp/packet-facts"
+contains "$(audit_adapt_facts "$tmp/packet-facts")" 'ADAPT_FACT db_max_allowed_packet=16777216'
 contains "$(audit_incident_plan "$tmp/app-restore")" $'database\t'
 (
   audit_route_http() {
