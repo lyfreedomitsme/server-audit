@@ -22,8 +22,20 @@ jobs:
           persist-credentials: false
       - run: |
           bash -n server_audit.sh
-          for test in tests/legacy_traffic.sh tests/kernel_compat.sh tests/incident.sh tests/sites.sh tests/app_routes.sh tests/control_plane.sh; do
+          for test in tests/legacy_traffic.sh tests/kernel_compat.sh tests/incident.sh tests/sites.sh tests/app_routes.sh tests/control_plane.sh tests/adaptive.sh; do
             bash "$test" || exit 1
+          done
+  report-safety:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline redaction, compact output and paste transport tests
+        run: |
+          for test in tests/redaction.py tests/hmac.py tests/compact.py tests/paste.py tests/paste_https.py; do
+            python3 -u "$test" || exit 1
           done
   legacy-and-modern:
     runs-on: ubuntu-latest
@@ -40,4 +52,4 @@ jobs:
           AUDIT_TEST_IMAGE: ${{ matrix.image }}
         run: |
           docker pull "$AUDIT_TEST_IMAGE"
-          docker run --rm --network none -v "$PWD:/src:ro" -w /src "$AUDIT_TEST_IMAGE" bash -c 'bash --version | head -1; bash -n server_audit.sh && bash tests/legacy_traffic.sh && bash tests/kernel_compat.sh'
+          docker run --rm --network none -v "$PWD:/src:ro" -w /src "$AUDIT_TEST_IMAGE" bash -c 'bash --version | head -1; bash -n server_audit.sh && bash tests/legacy_traffic.sh && bash tests/kernel_compat.sh && bash tests/adaptive.sh'

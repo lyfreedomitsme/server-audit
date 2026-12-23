@@ -1,0 +1,30 @@
+name: Server Audit isolated load test
+on:
+  push:
+    branches:
+      - 'main'
+      - 'develop/v4.0.0'
+    paths:
+      - 'server_audit.sh'
+      - 'tests/load_isolated.py'
+      - '.github/workflows/load-test.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bounded-load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build disposable test image
+        run: |
+          docker build -t audit-load-ci - <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 procps iproute2 util-linux sysstat lsof coreutils curl ca-certificates && rm -rf /var/lib/apt/lists/*
+          DOCKER
+      - name: Baseline and controlled mixed load
+        run: |
+          docker run --rm --init --network none --cpus=1 --memory=384m --memory-swap=384m --pids-limit=128 --ipc=private --cap-drop=ALL --security-opt=no-new-privileges -e CI=true -e AUDIT_ISOLATED_LOAD_TEST=1 -v "$PWD:/src:ro" -w /src audit-load-ci python3 -u tests/load_isolated.py

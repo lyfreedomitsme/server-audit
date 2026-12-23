@@ -86,6 +86,7 @@ NGINX
       done
       if [ "$route" = 1 ]; then
         case "$url" in
+          */wp-login.php) printf '200 text/html; charset=UTF-8';;
           */wp-json/|*/hide/) printf '404 text/html; charset=UTF-8';;
           */index.php\?rest_route=/) printf '200 application/json; charset=UTF-8';;
           *) fail "unexpected path $url";;
@@ -106,6 +107,7 @@ contains "$report" 'APP_FINDING app.test .htaccess is world-writable'
 contains "$report" 'APP_FINDING app.test WordPress .htaccess empty with Apache vhost'
 contains "$report" 'AllowOverride FileInfo (candidate; includes/merging not evaluated)'
 contains "$report" 'FRONT https://app.test/ via 198.51.100.9:443 => HTTP 200'
+contains "$report" 'APP_ROUTE app.test FRONT https /wp-login.php via=198.51.100.9:443 HTTP 200'
 contains "$report" 'APP_ROUTE app.test FRONT https /hide/ via=198.51.100.9:443 HTTP 404'
 contains "$report" 'APP_ROUTE app.test BACKEND http /wp-json/ via=127.0.0.1:8080 HTTP 404'
 contains "$report" 'APP_FINDING app.test FRONT WordPress REST pretty path=404 but query route=200 JSON'

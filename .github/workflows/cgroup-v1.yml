@@ -1,0 +1,39 @@
+name: Server Audit live cgroup v1 VM
+on:
+  push:
+    branches:
+      - 'main'
+      - 'develop/v4.0.0'
+    paths:
+      - 'tests/cgroup_v1_vm.sh'
+      - '.github/workflows/cgroup-v1.yml'
+      - 'server_audit.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  legacy-kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static cpio
+      - name: Fetch Ubuntu 22.04 GA kernel with legacy memory controller
+        run: |
+          mkdir -p "$RUNNER_TEMP/audit-v1-kernel"
+          docker run --rm -v "$RUNNER_TEMP/audit-v1-kernel:/out" ubuntu:22.04 bash -ec '
+            apt-get update -qq
+            pkg=$(apt-cache depends linux-image-generic | awk "/Depends: linux-image-5[.]15[.]0-[0-9]+-generic/{print \$2;exit}")
+            test -n "$pkg"
+            cd /tmp
+            apt-get download "$pkg"
+            dpkg-deb -x ./*.deb /tmp/kernel
+            cp /tmp/kernel/boot/vmlinuz-* /out/vmlinuz
+            chmod 644 /out/vmlinuz
+          '
+      - name: Boot real cgroup v1 guest and validate counters
+        run: AUDIT_V1_KERNEL="$RUNNER_TEMP/audit-v1-kernel/vmlinuz" bash tests/cgroup_v1_vm.sh

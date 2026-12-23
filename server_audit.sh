@@ -293,7 +293,8 @@ with open(sys.argv[1], "r", encoding="utf-8", errors="surrogateescape") as sourc
         if not skip:
             # Preserve original line ending; patterns should not swallow it.
             text = line.rstrip("\r\n")
-            target.write(redact(text) + line[len(text):])
+            text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text)
+            target.write(redact(text) + line[len(line.rstrip("\r\n")):])
 PYTHON_SECRET_FILTER
 )
 
@@ -308,7 +309,7 @@ redact_file_mask_only() {
   local bare="[^[:space:],;}\"'<>]+"
   # Strip private-key blocks first; a log can embed the entire PEM on one line.
   # Keep diagnostic lines outside the block and do not depend on Python.
-  awk '
+  LC_ALL=C tr '\000-\010\013-\037\177' ' ' < "$src" | awk '
     /-----BEGIN [A-Za-z0-9 -]*PRIVATE KEY-----/ {
       print "[REDACTED PRIVATE KEY BLOCK]"
       skip=($0 !~ /-----END [A-Za-z0-9 -]*PRIVATE KEY-----/)
@@ -317,7 +318,7 @@ redact_file_mask_only() {
     /-----END [A-Za-z0-9 -]*PRIVATE KEY-----/ {skip=0; next}
     skip {next}
     {print}
-  ' "$src" | sed -E \
+  ' | sed -E \
     -e "s/${prefix}${dq}/\\1\"[REDACTED]\"/gI" \
     -e "s/${prefix}${sq}/\\1'[REDACTED]'/gI" \
     -e "s/${prefix}${bare}/\\1[REDACTED]/gI" \
@@ -345,7 +346,7 @@ redact_file_mask_only() {
 # Only read state/config metadata. No restarts, enable/disable, installs, tuning,
 # cache removal, or SWAP changes. Never evaluate a string taken from a config.
 audit_cmd() {
-  if has timeout; then timeout -k 2s "${AUDIT_TIMEOUT}s" "$@"; else "$@"; fi
+  if has timeout; then timeout -k 2s "${AUDIT_TIMEOUT}s" "$@"; else printf "[!] Command skipped: timeout unavailable (%s)\n" "$1" >&2; return 125; fi
 }
 audit_exec() {
   printf '%s' '--- $'; printf ' %q' "$@"; printf ' ---\n'
@@ -378,7 +379,20 @@ AUDIT_PANEL_BUDGET=$(audit_number "${AUDIT_PANEL_BUDGET:-120}" 120 300)
 AUDIT_MAX_FILES=$(audit_number "${AUDIT_MAX_FILES:-20}" 20 100)
 AUDIT_BOT_FILES=$(audit_number "${AUDIT_BOT_FILES:-12}" 12 60)
 AUDIT_BOT_LINES=$(audit_number "${AUDIT_BOT_LINES:-10000}" 10000 10000)
-AUDIT_REPORT_LINES=$(audit_number "${AUDIT_REPORT_LINES:-8000}" 8000 20000)
+# Full collected/redacted report by default. Explicit positive cap is opt-in.
+AUDIT_REPORT_LINES=${AUDIT_REPORT_LINES:-0}
+if [ "$AUDIT_REPORT_LINES" != 0 ]; then AUDIT_REPORT_LINES=$(audit_number "$AUDIT_REPORT_LINES" 8000 20000); fi
+AUDIT_MODE=${AUDIT_MODE:-auto}
+AUDIT_FOCUS=${AUDIT_FOCUS:-}
+if [[ ! "$AUDIT_MODE" =~ ^(quick|auto|deep)$ ]]; then echo "AUDIT_MODE must be quick, auto or deep" >&2; exit 2; fi
+if [ -n "$AUDIT_FOCUS" ] && [[ ! "$AUDIT_FOCUS" =~ ^(ipc|web|database|resources|disk|network|history|ssh|tls|packages|docker)(,(ipc|web|database|resources|disk|network|history|ssh|tls|packages|docker))*$ ]]; then echo "Invalid AUDIT_FOCUS" >&2; exit 2; fi
+if [ "$AUDIT_MODE" = quick ] && [ -n "$AUDIT_FOCUS" ]; then echo "AUDIT_FOCUS requires auto or deep mode" >&2; exit 2; fi
+adapt_budget_default=90; adapt_commands_default=36; adapt_modules_default=7
+if [ "$AUDIT_MODE" = deep ]; then adapt_budget_default=180; adapt_commands_default=60; adapt_modules_default=11; fi
+AUDIT_ADAPT_BUDGET=$(audit_number "${AUDIT_ADAPT_BUDGET:-$adapt_budget_default}" "$adapt_budget_default" 300)
+AUDIT_ADAPT_TIMEOUT=$(audit_number "${AUDIT_ADAPT_TIMEOUT:-8}" 8 20)
+AUDIT_ADAPT_MAX_COMMANDS=$(audit_number "${AUDIT_ADAPT_MAX_COMMANDS:-$adapt_commands_default}" "$adapt_commands_default" 80)
+AUDIT_ADAPT_MAX_MODULES=$(audit_number "${AUDIT_ADAPT_MAX_MODULES:-$adapt_modules_default}" "$adapt_modules_default" 11)
 AUDIT_DOMAIN="${AUDIT_DOMAIN:-}"
 audit_domain_ok() {
   # HTTP Host/SNI needs an actual DNS hostname, not a wildcard, literal IP,
@@ -392,7 +406,7 @@ if [ -n "$AUDIT_DOMAIN" ] && ! audit_domain_ok "$AUDIT_DOMAIN"; then
 fi
 AUDIT_DOMAIN=${AUDIT_DOMAIN,,}
 AUDIT_PATH="${AUDIT_PATH:-}"
-AUDIT_APP_SITES=$(audit_number "${AUDIT_APP_SITES:-5}" 5 30)
+AUDIT_APP_SITES=$(audit_number "${AUDIT_APP_SITES:-10}" 10 30)
 
 audit_site_order() {
   # Read rows "primary name", "alias name", "target name". Deduplicate,
@@ -659,27 +673,28 @@ audit_ipc_pressure() {
     audit_cmd tail -n 300 "$f" | awk -v f="$f" '/AH00023|AH01760|[Nn]o space left on device/ {n++;if(/mutex|semaphore|AH01760|opaque_lock/)m++} END{if(n)printf "IPC_LOG source=%s enospc_or_lock_errors=%d mutex_signals=%d (last 300 lines)\n",f,n,m}'
   done
 }
+# Do not alert on masked kernel paths (/proc/acpi etc.) or virtual sysfs.
+# Preserve real writable tmpfs (/run, /dev/shm, custom application mounts).
+audit_df_warnings() {
+  local kind="$1" flag="-P" threshold=90 label="filesystem"
+  if [ "$kind" = inode ]; then flag="-Pi"; threshold=80; label="inode usage"; fi
+  audit_cmd df -l "$flag" 2>&1 | awk -v t="$threshold" -v label="$label" '
+    NR==1 {print;next}
+    $5~/^[0-9]+%$/ && $5+0>=t && $6 !~ /^\/(proc|sys)(\/|$)/ {print "[!] " label " >=" t "%:",$0}'
+}
 audit_disk_pressure() {
   sep "INCIDENT — STORAGE / MEMORY PRESSURE"
-  df -P 2>&1 | awk 'NR==1 {print;next} $5+0>=90 {print "[!] filesystem >=90%:",$0}'
-  df -Pi 2>&1 | awk 'NR==1 {print;next} $5+0>=80 {print "[!] inode usage >=80%:",$0}'
+  audit_df_warnings blocks
+  audit_df_warnings inode
   if [ -r /proc/pressure/memory ]; then audit_exec cat /proc/pressure/memory; fi
   if [ -r /proc/pressure/io ]; then audit_exec cat /proc/pressure/io; fi
   audit_exec free -h
   audit_exec df -h /
   echo "--- RSS by process name (sum may double-count shared memory) ---"
   ps -eo comm=,rss= | awk '{n[$1]++; r[$1]+=$2} END{for(k in n)printf "%10.1f MiB %5d %s\n",r[k]/1024,n[k],k}' | sort -nr | head -n 20
-  if [ "${DEEP_DISK:-0}" = 1 ] || df -P / /www /var 2>/dev/null | awk 'NR>1&&$5+0>=90{found=1} END{exit !found}' || df -Pi / /www /var 2>/dev/null | awk 'NR>1&&$5+0>=80{found=1} END{exit !found}'; then
-    local d
-    echo "--- bounded du (same filesystem, low priority; partial if timeout) ---"
-    for d in / /www /www/server /www/server/nginx/proxy_cache_dir /www/wwwroot /var /var/log; do
-      [ -d "$d" ] || continue
-      echo "[$d]"
-      audit_cmd nice -n 19 du -xhd1 "$d" 2>&1 | sort -hr | head -n 12
-      local rc=${PIPESTATUS[0]}
-      [ "$rc" -eq 0 ] || echo "[!] du incomplete (exit=$rc)"
-    done
-  fi
+  # Deep directory traversal belongs to the bounded adaptive disk module.
+  if [ "${DEEP_DISK:-0}" = 1 ]; then echo "DISK_DEEP_REQUEST explicit DEEP_DISK=1"; fi
+  echo "Directory scans deferred to the adaptive phase; no duplicate traversal."
 }
 audit_local_port_status() {
   # For a local endpoint: exact port and matching IPv4/IPv6/wildcard listener.
@@ -1112,9 +1127,11 @@ audit_route_pair() {
   local label="$1" scheme="$2" d="$3" ip="$4" port="$5" wp="$6" start="$7" p out pretty="" query=""
   local -a paths=()
   [ "$wp" = 1 ] && paths+=(/wp-json/ '/index.php?rest_route=/')
+  # Login GET only for the explicit target. Never submit credentials or follow redirects.
+  [ "$wp" = 1 ] && [ "$d" = "$AUDIT_DOMAIN" ] && paths+=(/wp-login.php)
   [ "$d" = "$AUDIT_DOMAIN" ] && [ -n "$AUDIT_PATH" ] && paths+=("$AUDIT_PATH")
   for p in "${paths[@]}"; do
-    if ((SECONDS-start>=AUDIT_HTTP_BUDGET)); then printf 'APP_ROUTE %s %s %s => NOT CHECKED (HTTP time budget)\n' "$d" "$label" "$p"; break; fi
+    if ((SECONDS-start>=AUDIT_HTTP_BUDGET)); then printf 'APP_ROUTE %s %s %s => NOT CHECKED (HTTP time budget)\n' "$d" "$label" "$p"; continue; fi
     out=$(audit_route_http "$label" "$scheme" "$d" "$ip" "$port" "$p")
     printf '%s\n' "$out"
     [ "$p" = /wp-json/ ] && pretty="$out"
@@ -1122,6 +1139,8 @@ audit_route_pair() {
   done
   if [[ "$pretty" == *' HTTP 404 '* && "$query" == *' HTTP 200 type=application/json '* ]]; then
     printf 'APP_FINDING %s %s WordPress REST pretty path=404 but query route=200 JSON; likely rewrite/routing or intentional REST restriction; compare .htaccess and vhost rules\n' "$d" "$label"
+  elif [[ "$pretty" == *' HTTP 200 type='* && "$pretty" != *' HTTP 200 type=application/json '* && "$query" == *' HTTP 200 type=application/json '* ]]; then
+    printf 'APP_FINDING %s %s WordPress REST pretty path=200 non-JSON but query route=200 JSON; inspect routing, redirects, cache or intentional filtering\n' "$d" "$label"
   fi
   return 0
 }
@@ -1241,7 +1260,7 @@ audit_web() {
   echo "HTTP limits: names=$AUDIT_MAX_SITES budget=${AUDIT_HTTP_BUDGET}s per_request=${AUDIT_HTTP_TIMEOUT}s (budget checked between sites; bounded requests may finish later)"
   echo "--- Application metadata (read-only; no config secrets, no PHP execution) ---"
   local meta_count=0
-  declare -A app_wordpress=()
+  declare -A app_wordpress=() app_inventory_root=()
   declare -ga AUDIT_APP_LOG_PATHS=()
   declare -gA AUDIT_APP_LOG_DOMAIN=()
   for d in "${AUDIT_DISCOVERED_DOMAINS[@]}"; do
@@ -1263,7 +1282,13 @@ audit_web() {
       audit_register_app_logs "$d" "$root"
       if [ -f "$root/wp-includes/version.php" ] && [ -f "$root/wp-load.php" ]; then
         app_wordpress["$d"]=1
-        audit_wp_inventory "$d" "$root"
+        # Shared document roots share static inventory, not HTTP health.
+        if [ -n "${app_inventory_root[$root]:-}" ]; then
+          printf 'APP_INVENTORY_SHARED %s with=%s (same document-root path; HTTP checks remain independent)\n' "$d" "${app_inventory_root[$root]}"
+        else
+          app_inventory_root["$root"]="$d"
+          audit_wp_inventory "$d" "$root"
+        fi
       fi
     fi
   done
@@ -1364,6 +1389,8 @@ audit_app_log_signals() {
       if(x~/table.*(crash|corrupt)|database.*corrupt/)return "database_corruption"
       if(x~/error establishing a database connection|sqlstate\[hy000\].*connection|mysql.*(connection refused|server has gone away)|database.*(connection refused|unable to connect)|too many connections/)return "database_connection"
       if(x~/access denied for user|sqlstate\[28000\]|authentication failed.*database/)return "database_auth"
+      if(x~/access denied|insufficient privilege|permission denied/ && x~/max_allowed_packet/ && x~/set[[:space:]]+(@@)?global/)return "database_global_packet_denied"
+      if(x~/access denied|insufficient privilege|permission denied/ && x~/(privilege|set[[:space:]]+(@@)?global)/ && x~/(database error|sqlstate|for query|mysql|mariadb|privilege)/)return "database_privilege"
       if(x~/wordpress database error|sqlstate\[|database query error/)return "database_query"
       if(x~/call to undefined (function|method)|class .* not found|interface .* not found|trait .* not found|cannot redeclare|failed opening required|require.*failed to open stream|cannot load.*extension|unable to load dynamic library|cannot find module|module_not_found|modulenotfounderror|no module named|importerror/)return "dependency_or_compatibility"
       if(x~/php parse error|syntax error|syntaxerror|unexpected token/)return "syntax_error"
@@ -1389,6 +1416,7 @@ audit_app_log_signals() {
       return "warning"
     }
     function component(x, m,a) {
+      if(x~/wpvivid_restore|wp_ajax_wpvivid_do_restore/)return "wordpress-plugins/wpvivid-backuprestore"
       if(match(x,/wp-content\/(plugins|mu-plugins|themes)\/[a-z0-9_.-]+/)){
         m=substr(x,RSTART,RLENGTH);split(m,a,"/");return "wordpress-" a[2] "/" a[3]}
       if(match(x,/vendor\/[a-z0-9_.-]+\/[a-z0-9_.-]+/))return "composer-" substr(x,RSTART,RLENGTH)
@@ -1406,6 +1434,12 @@ audit_app_log_signals() {
         if(match(x,/wp-content\/plugins\/[a-z0-9_-]+/)){p=substr(x,RSTART,RLENGTH);sub(/^.*\//,"",p);plugins[p]=1}
       }
       if(c=="routing")routing++
+      if(c=="database_global_packet_denied"){
+        if(match(x,/max_allowed_packet[[:space:]]*=[[:space:]]*[0-9]+/)){
+          p=substr(x,RSTART,RLENGTH);sub(/^.*=[[:space:]]*/,"",p)
+          if(length(p)<=10&&p+0>0&&p+0<=1073741824&&p+0>packet_max)packet_max=p+0
+        }
+      }
       if(c=="database_missing_table")db++
       if(c=="missing_file")script++
       if(c=="permission")permission++
@@ -1419,6 +1453,7 @@ audit_app_log_signals() {
     END{
       if(captcha){p="";for(k in plugins)p=p (p?",":"") k;printf "APP_LOG %s captcha_signals=%d plugins=%s (sampled; authentication failure cause unknown)\n",f,captcha,(p?p:"unknown")}
       if(routing||db||script||permission)printf "APP_LOG %s routing_signals=%d missing_table_signals=%d missing_script_signals=%d permission_signals=%d (sampled; may be intentional requests)\n",f,routing,db,script,permission
+      if(packet_max>0)printf "APP_DB_PACKET domain=%s requested_max_bytes=%.0f (sampled denied SET GLOBAL; not proof of required setting)\n",domain,packet_max
       # Rank fatal/error categories ahead of noisy notices. Fixed output cap;
       # report counts only, never bodies, query values, credentials or traces.
       for(i=1;i<=8;i++){
@@ -1434,7 +1469,7 @@ audit_app_log_signals() {
         for(k in hits){split(k,a,SUBSEP);rank=sev_rank(a[2])*100000+hits[k];if(rank>score||(rank==score&&k<best)){score=rank;best=k}}
         if(best=="")break
         split(best,a,SUBSEP)
-        printf "APP_COMPONENT_ERROR source=%s domain=%s component=%s severity=%s category=%s count=%d (log path association; not proven root cause)\n",f,domain,a[1],a[2],a[3],hits[best]
+        printf "APP_COMPONENT_ERROR source=%s domain=%s component=%s severity=%s category=%s count=%d (log path or signature association; not proven root cause)\n",f,domain,a[1],a[2],a[3],hits[best]
         delete hits[best]
       }
       for(k in stack){if(++seen_stack>3)break;printf "APP_STACK_MENTION source=%s domain=%s component=%s count=%d (stack frame only; not culprit proof)\n",f,domain,k,stack[k]}
@@ -1683,9 +1718,96 @@ audit_access_sample() {
 }
 
 # ---------- Current pressure (bounded; no SQL text or config secrets) ----------
+# cgroup v2: report this process's visible cgroup, not the host totals.
+# Ancestor limits may be tighter; do not infer availability from an unknown
+# mount or a v1 hierarchy. memory working set is an approximation.
+# Find controller paths from mountinfo + /proc/self/cgroup, including
+# non-root mount roots and combined cpu,cpuacct mounts. Never source files.
+audit_cgroup_path() {
+  local controller="$1" cgfile="$2" mounts="$3"
+  awk -F: -v c="$controller" '
+    FNR==NR {
+      if(c=="v2"&&$1=="0"&&$2==""){rel=$3;found=1}
+      else {n=split($2,a,",");for(i=1;i<=n;i++)if(a[i]==c){rel=$3;found=1}}
+      next
+    }
+    found {
+      n=split($0,a," ");sep=0;for(i=7;i<=n;i++)if(a[i]=="-"){sep=i;break}
+      if(!sep)next
+      if(c=="v2"){if(a[sep+1]!="cgroup2")next}
+      else {if(a[sep+1]!="cgroup")next;ok=0;m=split(a[sep+3],opts,",");for(i=1;i<=m;i++)if(opts[i]==c)ok=1;if(!ok)next}
+      root=a[4];mp=a[5]
+      # Paths with escapes are deliberately not interpreted.
+      if(root~/\\|(^|\/)\.\.(\/|$)/||mp~/\\|(^|\/)\.\.(\/|$)/||rel~/\\|(^|\/)\.\.(\/|$)/||rel!~/^\//||mp!~/^\//)next
+      if(root=="/")suffix=rel
+      else if(rel==root)suffix="/"
+      else if(index(rel,root "/")==1)suffix=substr(rel,length(root)+1)
+      else if(rel=="/")suffix="/" # cgroup namespace mounted at its own root
+      else next
+      sub(/\/$/,"",mp);if(suffix=="/")suffix=""
+      print mp suffix;exit
+    }' "$cgfile" "$mounts"
+}
+audit_cgroup_snapshot() {
+  local cgfile="${1:-/proc/self/cgroup}" mounts="${2:-/proc/self/mountinfo}"
+  local dir cpu acct mem pids version
+  dir=$(audit_cgroup_path v2 "$cgfile" "$mounts")
+  if [ -n "$dir" ] && [ -r "$dir/cgroup.controllers" ]; then
+    version=2;cpu="$dir";acct="$dir";mem="$dir";pids="$dir"
+  else
+    version=1
+    cpu=$(audit_cgroup_path cpu "$cgfile" "$mounts")
+    acct=$(audit_cgroup_path cpuacct "$cgfile" "$mounts")
+    mem=$(audit_cgroup_path memory "$cgfile" "$mounts")
+    pids=$(audit_cgroup_path pids "$cgfile" "$mounts")
+  fi
+  awk -v ver="$version" -v cd="$cpu" -v ad="$acct" -v md="$mem" -v pd="$pids" '
+    function first(dir,file, x,path){if(dir=="")return "-";path=dir "/" file;if((getline x < path)>0){close(path);return x}close(path);return "-"}
+    function metric(dir,file,key, x,a,path){if(dir=="")return "-";path=dir "/" file;while((getline x < path)>0){split(x,a," ");if(a[1]==key){close(path);return a[2]}}close(path);return "-"}
+    function num(x){return x~/^[0-9]+([.][0-9]+)?$/}
+    BEGIN{
+      split(first("/proc","uptime"),t," ")
+      if(ver==2){
+        split(first(cd,"cpu.max"),cpu," ");q=cpu[1];p=cpu[2];u=metric(ad,"cpu.stat","usage_usec")
+        mc=first(md,"memory.current");ml=first(md,"memory.max");cache=metric(md,"memory.stat","inactive_file")
+        oom=metric(md,"memory.events","oom");kill=metric(md,"memory.events","oom_kill");fail=metric(md,"memory.events","max")
+      }else{
+        q=first(cd,"cpu.cfs_quota_us");p=first(cd,"cpu.cfs_period_us");u=first(ad,"cpuacct.usage");if(num(u))u=sprintf("%.0f",u/1000)
+        if(q=="-1")q="max"
+        mc=first(md,"memory.usage_in_bytes");ml=first(md,"memory.limit_in_bytes");if(num(ml)&&ml>=1152921504606846976)ml="max"
+        cache=metric(md,"memory.stat","total_inactive_file");if(!num(cache))cache=metric(md,"memory.stat","inactive_file")
+        oom="-";kill=metric(md,"memory.oom_control","oom_kill");fail=first(md,"memory.failcnt")
+      }
+      th=metric(cd,"cpu.stat","nr_throttled");pc=first(pd,"pids.current");pl=first(pd,"pids.max")
+      if(num(q)&&q>0&&num(p)&&p>0||num(ml)||num(pl)||num(kill)&&kill>0||num(fail)&&fail>0)
+        printf "CGROUP_SAMPLE time=%s quota=%s period=%s usage_usec=%s throttled=%s memory_current=%s memory_max=%s inactive_file=%s pids_current=%s pids_max=%s version=%s oom=%s oom_kill=%s memory_limit_events=%s\n",t[1],q,p,u,th,mc,ml,cache,pc,pl,ver,oom,kill,fail
+    }'
+}
+audit_cgroup_summary() {
+  awk '
+    function val(key, i,a){for(i=1;i<=NF;i++){split($i,a,"=");if(a[1]==key)return a[2]}return ""}
+    function num(x){return x~/^[0-9]+([.][0-9]+)?$/}
+    /^CGROUP_SAMPLE /{
+      t=val("time");q=val("quota");p=val("period");u=val("usage_usec");th=val("throttled")
+      m=val("memory_current");ml=val("memory_max");c=val("inactive_file");pc=val("pids_current");pl=val("pids_max");ver=val("version");kill=val("oom_kill");oom=val("oom");fail=val("memory_limit_events")
+      if(++n==1){bt=t;bu=u;bq=q;bp=p;bth=th;bkill=kill}
+    }
+    END{
+      if(!n)exit
+      cpu="unknown";mem="unknown";pid="unknown";delta="unknown"
+      if(n>=2&&num(t)&&num(bt)&&t-bt>=0.5&&num(q)&&q>0&&num(p)&&p>0&&q==bq&&p==bp&&num(u)&&num(bu)&&u>=bu)
+        cpu=sprintf("%.1f",100*(u-bu)/((t-bt)*1000000*q/p))
+      if(n>=2&&num(th)&&num(bth)&&th>=bth)delta=sprintf("%.0f",th-bth)
+      if(num(m)&&num(ml)&&ml>0&&num(c))mem=sprintf("%.1f",100*(m>c?m-c:0)/ml)
+      if(num(pc)&&num(pl)&&pl>0)pid=sprintf("%.1f",100*pc/pl)
+      kd="unknown";if(n>=2&&num(kill)&&num(bkill)&&kill>=bkill)kd=sprintf("%.0f",kill-bkill)
+      printf "LIVE_CGROUP cpu_quota_pct=%s mem_working_pct=%s pids_pct=%s throttle_events_delta=%s version=%s oom_kill_total=%s oom_kill_delta=%s oom_total=%s memory_limit_events=%s (visible cgroup; memory working set approx; counters lifetime; ancestor limits may differ)\n",cpu,mem,pid,delta,ver==""?"unknown":ver,num(kill)?kill:"unknown",kd,num(oom)?oom:"unknown",num(fail)?fail:"unknown"
+    }'
+}
 audit_runtime_pressure() {
   sep "INCIDENT — LIVE LOAD / DATABASE CONTENTION"
-  local cores load snapshot rc bin sql
+  local cores load snapshot rc bin sql cg_before cg_after
+  cg_before=$(audit_cgroup_snapshot)
   cores=$(nproc 2>/dev/null || echo unknown)
   load=$(cat /proc/loadavg 2>/dev/null || true)
   printf 'LOAD_SNAPSHOT vcpu=%s loadavg=%s\n' "$cores" "$load"
@@ -1704,6 +1826,11 @@ audit_runtime_pressure() {
           else print "LIVE_CPU unavailable (unexpected vmstat format)"}'
     else echo "[!] vmstat unavailable (exit=$rc)"; fi
   else echo "LIVE_CPU unavailable (vmstat missing)"; fi
+  cg_after=$(audit_cgroup_snapshot)
+  if [ -n "$cg_before" ] && [ -n "$cg_after" ]; then
+    printf '%s\n%s\n' "$cg_before" "$cg_after"
+    printf '%s\n%s\n' "$cg_before" "$cg_after" | audit_cgroup_summary
+  fi
   if has free; then audit_cmd free -m; fi
   if has ss; then audit_cmd ss -s; fi
   echo "--- process snapshot (CPU is lifetime average, not instantaneous) ---"
@@ -1717,6 +1844,8 @@ audit_runtime_pressure() {
         printf '%s\n' "$snapshot" | awk -F '\t' 'NF==4 && $4~/^[0-9]+$/ {printf "DB_ACTIVITY db=%s command=%s state=%s count=%d\n",$1,$2,$3,$4}'
       else echo "DB_ACTIVITY no other sessions visible"; fi
       echo "DB_ACTIVITY snapshot only; visibility depends on SQL privileges; top 20 groups."
+      snapshot=$(audit_cmd "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SHOW GLOBAL STATUS LIKE 'Innodb_row_lock_current_waits'" 2>/dev/null) || snapshot=""
+      printf '%s\n' "$snapshot" | awk '$1=="Innodb_row_lock_current_waits"&&$2~/^[0-9]+$/{print "DB_LOCK_CURRENT " $2}'
     else echo "DB_ACTIVITY unavailable (local socket/auth/SQL failure; no retry)"; fi
   fi
 }
@@ -1928,8 +2057,13 @@ audit_package_health() {
   local AUDIT_TIMEOUT=$AUDIT_PACKAGE_TIMEOUT
   if has dpkg; then
     result=$(audit_cmd dpkg --audit 2>&1); rc=$?
-    if [ "$rc" = 0 ] && [ -z "$result" ]; then echo "PACKAGE dpkg audit: clean"
-    else echo "PACKAGE dpkg audit (exit=$rc):"; printf '%s\n' "$result" | head -n 40; fi
+    if [ "$rc" = 0 ] && [ -z "$result" ]; then echo "PACKAGE dpkg audit: clean"; echo "PACKAGE_STATE check=dpkg status=ok"
+    else
+      echo "PACKAGE dpkg audit (exit=$rc):"; printf '%s\n' "$result" | head -n 40
+      if [ "$rc" = 0 ]; then echo "PACKAGE_STATE check=dpkg status=needs_review"
+      elif [ "$rc" = 124 ] || [ "$rc" = 137 ] || [ "$rc" = 125 ]; then echo "PACKAGE_STATE check=dpkg status=unavailable"
+      else echo "PACKAGE_STATE check=dpkg status=error"; fi
+    fi
     echo "--- installed panel and related package versions/status ---"
     installed=$(audit_cmd dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' 2>/dev/null | grep -Ei ' (fastpanel2[^ ]*|hestia[^ ]*|vesta[^ ]*|ispmanager[^ ]*|isp-system[^ ]*|directadmin[^ ]*|plesk[^ ]*|psa[^ ]*|sw-cp-server[^ ]*|webmin[^ ]*|cloudpanel[^ ]*|mysql-(server|client)[^ ]*|mariadb-(server|client)[^ ]*) ' | head -n 60)
     printf '%s\n' "$installed" | sed '/^$/d;s/^/PACKAGE INSTALLED /'
@@ -1937,6 +2071,10 @@ audit_package_health() {
       # Simulation only. No refresh, install/upgrade, lock deletion or repair.
       result=$(audit_cmd apt-get -s -o Debug::NoLocking=1 check 2>&1); rc=$?
       echo "PACKAGE apt dependency check exit=$rc"; printf '%s\n' "$result" | head -n 35
+      if [ "$rc" = 0 ]; then echo "PACKAGE_STATE check=apt status=ok"
+      elif [ "$rc" = 124 ] || [ "$rc" = 137 ] || [ "$rc" = 125 ]; then echo "PACKAGE_STATE check=apt status=unavailable"
+      else echo "PACKAGE_STATE check=apt status=needs_review"; fi
+      echo "PACKAGE_NOTE repository freshness, downloads and installer-specific dependencies not verified by simulation"
       if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ]; then
         echo "--- repair simulation only (no package removals permitted) ---"
         audit_cmd apt-get -s -o Debug::NoLocking=1 --no-remove --fix-broken install 2>&1 | head -n 40
@@ -1966,6 +2104,7 @@ audit_package_health() {
       if [ "$manager" = dnf ]; then result=$(audit_cmd dnf -C check --dependencies 2>&1); rc=$?
       else result=$(audit_cmd yum -C check dependencies 2>&1); rc=$?; fi
       echo "PACKAGE $manager dependency check exit=$rc"
+      if [ "$rc" = 0 ]; then echo "PACKAGE_STATE check=$manager status=ok"; elif [ "$rc" = 124 ] || [ "$rc" = 137 ] || [ "$rc" = 125 ]; then echo "PACKAGE_STATE check=$manager status=unavailable"; else echo "PACKAGE_STATE check=$manager status=needs_review"; fi
       printf '%s\n' "$result" | head -n 40
       local -a rpm_names=()
       mapfile -t rpm_names < <(printf '%s\n' "$installed" | awk '$1~/^[A-Za-z0-9][A-Za-z0-9+._-]*$/{print $1}' | sort -u | head -n 40)
@@ -1986,7 +2125,7 @@ audit_package_health() {
   else echo "PACKAGE dependency audit unavailable for this package manager"; fi
   if has lslocks; then
     echo "--- visible package-manager locks (no lock file deletion) ---"
-    audit_cmd lslocks -n -o COMMAND,PID,PATH 2>/dev/null | grep -E '/(apt|dpkg|rpm|dnf|yum)/|/var/lib/dpkg/lock|/var/lib/rpm/\.rpm.lock' | head -n 12
+    audit_cmd lslocks -n -o COMMAND,PID,PATH 2>/dev/null | grep -E '/(apt|dpkg|rpm|dnf|yum)/|/var/lib/dpkg/lock|/var/lib/rpm/\.rpm.lock' | head -n 12 | sed 's/^/PACKAGE_LOCK /'
   fi
 }
 
@@ -2161,9 +2300,525 @@ audit_firewall_health() {
 }
 
 
+# ---------- Adaptive incident engine (v4.0 experimental) ----------
+# Rules consume bounded primary observations. Never execute log contents.
+# All dispatch targets and command arguments are authored here.
+audit_incident_plan() {
+  LC_ALL=C awk -v mode="$AUDIT_MODE" -v focus="$AUDIT_FOCUS" '
+    function add(id,why){if(!(id in seen)){seen[id]=1;order[++n]=id;reason[id]=why}}
+    function val(key, i,a){for(i=1;i<=NF;i++){split($i,a,"=");if(a[1]==key)return a[2]}return ""}
+    function pct(x,a){split(x,a,"/");return a[2]>0?100*a[1]/a[2]:-1}
+    /^## /{sec=$0;next}
+    sec ~ /IPC \/ KERNEL/ && /^IPC_SEM /{if(pct(val("arrays"))>=75||pct(val("semaphores"))>=75)add("ipc","semaphore capacity")}
+    sec ~ /IPC \/ KERNEL/ && /^IPC_LOG / && val("mutex_signals")+0>0 {mutex=1}
+    sec ~ /IPC \/ KERNEL/ && /^KERNEL_FINDING /{if($0~/conntrack/)add("network","conntrack capacity");else if($0~/file handle/)add("resources","file handles")}
+    sec ~ /SERVICES \/ AUTOSTART/ && /^SERVICE_FINDING /{
+      if($2~/^(httpd|apache2|nginx|lshttpd|lsws|php.*fpm)/)add("web","web service failure or restart loop")
+      if($2~/^(httpd|apache2)/)apache=1
+      if($2~/^(mysql|mysqld|mariadb|postgresql)/)add("database","database service failure")
+      if($2~/^(ssh|sshd)\./)add("ssh","SSH service failure")
+      if($2~/^(docker|containerd)\./)add("docker","container runtime service failure")
+      add("history","service failure or restart loop")
+    }
+    sec ~ /PACKAGE MANAGER/ && /^PACKAGE_STATE / && $0~/status=(needs_review|error|busy)( |$)/ {add("packages","package manager state requires review")}
+    sec ~ /PACKAGE MANAGER/ && /^PACKAGE_LOCK / {add("packages","package-manager lock observed")}
+    sec ~ /^## DOCKER$/ && /^DOCKER_STATE / && $0~/status=(error|timeout)( |$)/ {add("docker","local Docker API unavailable")}
+    sec ~ /^## DOCKER$/ && /^DOCKER_PROBLEMS count=[1-9][0-9]*$/ {add("docker","restarting or unhealthy container observed")}
+    sec ~ /LIVE LOAD/ && /^LIVE_CGROUP / {if(val("cpu_quota_pct")+0>=80||val("mem_working_pct")+0>=85||val("pids_pct")+0>=80){add("resources","visible cgroup CPU/memory/PID pressure");add("history","compare pressure with retained history")}if(val("oom_kill_total")+0>0){add("resources","cgroup OOM kill counter");add("history","cgroup OOM history")}}
+    sec ~ /LIVE LOAD/ && /^LIVE_CPU /{
+      if(val("busy_avg")+0>=80||val("iowait_avg")+0>=15||val("steal_avg")+0>=10||val("blocked_avg")+0>=1){add("resources","CPU, IO or steal pressure");add("history","compare pressure with retained history")}
+    }
+    sec ~ /LIVE LOAD/ && /^DB_ACTIVITY db=/ && $0!~/command=Sleep / && tolower($0)~/state=.*(lock|waiting for)/ {add("database","database wait/lock snapshot");add("history","compare waits with historical workload")}
+    sec ~ /LIVE LOAD/ && /^DB_LOCK_CURRENT [0-9]+$/ && $2+0>0 {add("database","current InnoDB row lock waits");add("history","compare waits with historical workload")}
+    sec ~ /LIVE LOAD/ && /total.*used.*free.*available/{mem_header=1}
+    sec ~ /LIVE LOAD/ && /^Mem:/ && mem_header && NF>=7 && $2>0 && $NF~/^[0-9]+$/ && 100*$NF/$2<10 {add("resources","low available memory");add("history","compare memory pressure with history")}
+    sec ~ /WEB STACK/ && /^SITE RESULT / {if($0~/=(5[0-9][0-9]|000|ORIGIN_UNKNOWN)([\/ ]|$)|CONNECT_FAILURE|TIMEOUT/||($0~/http=NO_LISTENER/&&$0~/https=NO_LISTENER/))add("web","site or origin response failure")}
+    sec ~ /WEB STACK/ && /=> NO MATCHING LISTENER|=> NO UNIX SOCKET|=> SOCKET EXISTS BUT NOT LISTENING/ {add("web","configured upstream not listening")}
+    sec ~ /WEB STACK/ && /^SITE RESULT / && $0~/TLS_FAILURE/ {add("tls","TLS probe failure")}
+    sec ~ /CONTROL PANEL/ && /^PANEL / && $0~/\[TIMEOUT\]|\[CONNECT FAILURE\]|HTTP 5[0-9][0-9]/ {add("web","management panel response failure")}
+    sec ~ /CONTROL PANEL/ && /^PANEL / && $0~/\[TLS FAILURE\]/ {add("tls","panel TLS probe failure")}
+    sec ~ /STORAGE \/ MEMORY/ && /^DISK_DEEP_REQUEST / {add("disk","explicit DEEP_DISK=1")}
+    sec ~ /STORAGE \/ MEMORY|DISK \/ INODES/ && /^\[!\] (filesystem|inode usage)/ {add("disk","filesystem or inode pressure")}
+    sec ~ /STORAGE \/ MEMORY|DISK \/ INODES/ && $1~/^\// && $5~/^[0-9]+%$/ && $5+0>=90 {add("disk","filesystem usage >=90%")}
+    sec ~ /BOOT HISTORY/ && /Out of memory: Killed process|oom-kill|nf_conntrack.*table full/ {if($0~/conntrack/)add("network","historical conntrack saturation");else add("resources","historical OOM signal");add("history","retained kernel error")}
+    sec ~ /WEB \/ PHP \/ DB ERROR/ && /^APP_ERROR / && $0~/category=(database_missing_table|database_connection|database_global_packet_denied|database_privilege)( |$)/ {add("database","sampled application database error")}
+    sec ~ /WEB \/ PHP \/ DB ERROR/ && /^APP_DB_PACKET / {add("database","sampled denied global packet setting")}
+    sec ~ /WEB \/ PHP \/ DB ERROR/ && /max_children|server reached MaxRequestWorkers/ {add("web","sampled worker saturation signal");add("resources","sampled worker saturation signal")}
+    sec ~ /WEB \/ PHP \/ DB ERROR/ && /upstream timed out|connect\(\) failed.*upstream|upstream prematurely closed/ {add("web","sampled upstream error")}
+    END{
+      if(apache&&mutex)add("ipc","Apache failure plus sampled mutex errors")
+      if(mode=="deep"){add("ipc","explicit deep mode");add("web","explicit deep mode");add("database","explicit deep mode");add("resources","explicit deep mode");add("disk","explicit deep mode");add("network","explicit deep mode");add("history","explicit deep mode");add("ssh","explicit deep mode");add("tls","explicit deep mode");add("packages","explicit deep mode");add("docker","explicit deep mode")}
+      if(focus!=""){m=split(focus,f,",");for(i=1;i<=m;i++)add(f[i],"explicit focus")}
+      # Critical dependencies first, deterministic order; no arbitrary commands.
+      m=split("ipc web database resources disk network packages docker history ssh tls",p," ")
+      for(i=1;i<=m;i++)if(p[i] in seen)print p[i] "\t" reason[p[i]]
+    }' "$1"
+}
+
+# Deadline and command cap apply to the entire adaptive phase, not each module.
+# timeout is mandatory here; no unbounded fallback. No network-active commands.
+audit_adapt_cmd() {
+  local label="$1"; shift
+  local remain=$((AUDIT_ADAPT_DEADLINE-SECONDS)) limit rc
+  if ! has timeout; then printf 'ADAPT_CHECK id=%s status=SKIPPED reason=no_timeout\n' "$label"; return 0; fi
+  if ((remain<=1 || AUDIT_ADAPT_COUNT>=AUDIT_ADAPT_MAX_COMMANDS)); then
+    printf 'ADAPT_CHECK id=%s status=SKIPPED reason=budget\n' "$label"; return 0
+  fi
+  if ! has "$1"; then printf 'ADAPT_CHECK id=%s status=SKIPPED reason=missing_tool\n' "$label"; return 0; fi
+  ((AUDIT_ADAPT_COUNT+=1))
+  limit=$AUDIT_ADAPT_TIMEOUT; ((limit<remain)) || limit=$((remain-1))
+  printf 'ADAPT_COMMAND id=%s:' "$label"; printf ' %q' "$@"; printf '\n'
+  timeout -k 1s "${limit}s" "$@" </dev/null 2>&1 | awk -v label="$label" 'BEGIN{cap=(label~/^net_counters_/?4096:1000)} NR<=12{print "ADAPT_DATA " substr($0,1,cap);next}{buf[(NR-13)%38]=substr($0,1,cap)} END{if(NR>50)printf "[!] adaptive output capped: %d middle lines omitted\n",NR-50;start=NR-37;if(start<13)start=13;for(i=start;i<=NR;i++)print "ADAPT_DATA " buf[(i-13)%38]}'
+  rc=${PIPESTATUS[0]}
+  if [ "$rc" = 0 ]; then printf 'ADAPT_CHECK id=%s status=OK\n' "$label"
+  elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then printf 'ADAPT_CHECK id=%s status=TIMEOUT exit=%s\n' "$label" "$rc"
+  else printf 'ADAPT_CHECK id=%s status=ERROR exit=%s\n' "$label" "$rc"; fi
+  return 0
+}
+
+# Reuse the primary local-df evidence to prioritize pressured mountpoints.
+# Paths are arguments only, never shell code. Skip non-directories/bind files.
+audit_disk_scan_targets() {
+  local report="$1" path
+  local -a candidates=()
+  if [ -r "$report" ]; then
+    while IFS= read -r path; do
+      [[ "$path" == /* && "$path" != *$'\r'* && "$path" != *\\* ]] || continue
+      [ -d "$path" ] && [ ! -L "$path" ] || continue
+      case "$path" in /proc|/proc/*|/sys|/sys/*) continue;; esac
+      if has mountpoint && ! audit_cmd mountpoint -q -- "$path"; then continue; fi
+      candidates+=("$path")
+      (("${#candidates[@]}">=4)) && break
+    done < <(awk '
+      /^## /{sec=$0}
+      sec~/STORAGE \/ MEMORY/ && /^\[!\] (filesystem|inode usage) >=[0-9]+%:/ {
+        p=$0;sub(/^\[!\] (filesystem|inode usage) >=[0-9]+%:[[:space:]]*/,"",p)
+        split(p,a,/[[:space:]]+/)
+        if(a[5]!~/^[0-9]+%$/ || a[6]!~/^\//)next
+        for(i=1;i<=5;i++)sub(/^[[:space:]]*[^[:space:]]+[[:space:]]*/,"",p)
+        if(!seen[p]++)print p
+      }' "$report")
+  fi
+  if (("${#candidates[@]}"==0)); then
+    printf '%s\n' /var /home /www /root
+  else
+    printf '%s\n' "${candidates[@]}"
+  fi
+}
+audit_adapt_module() {
+  local module="$1" f bin day file tls_domain tls_port
+  case "$module" in
+    ipc)
+      audit_adapt_cmd sem_limits sysctl kernel.sem
+      audit_adapt_cmd sem_usage ipcs -us
+      audit_adapt_cmd sem_owners ipcs -s
+      audit_adapt_cmd sem_times ipcs -s -t
+      if audit_systemd; then
+        audit_adapt_cmd apache_state_httpd systemctl show httpd.service -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus
+        audit_adapt_cmd apache_state_apache2 systemctl show apache2.service -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus
+      fi
+      ;;
+    web)
+      audit_adapt_cmd web_listeners ss -lntp
+      audit_adapt_cmd web_sockets ss -lxnp
+      audit_adapt_cmd web_workers ps -eo pid,ppid,user,comm,state,wchan:24,rss --sort=-rss
+      if audit_systemd; then
+        audit_adapt_cmd web_journal journalctl -b -u httpd.service -u apache2.service -u nginx.service --no-pager -n 35 -o short-iso
+      fi
+      # More precise fixed-path samples; no entire configs or SQL text.
+      for f in /var/log/httpd/error_log /var/log/apache2/error.log /var/log/nginx/error.log /var/log/php-fpm/error.log /var/log/php*fpm.log /var/log/php/*fpm*.log /www/server/php/*/var/log/php-fpm.log; do
+        [ -r "$f" ] && [ -f "$f" ] || continue
+        audit_adapt_cmd web_error_sample tail -n 25 "$f"
+      done
+      ;;
+    packages)
+      audit_adapt_cmd package_processes ps -eo pid,etime,comm
+      if has lslocks; then
+        audit_adapt_cmd package_locks bash -c 'lslocks -n -o COMMAND,PID,PATH | awk "/\/(apt|dpkg|rpm|dnf|yum)\//{print}"'
+      fi
+      if has dpkg; then
+        audit_adapt_cmd package_dpkg dpkg --audit
+        audit_adapt_cmd package_apt apt-get -s -o Debug::NoLocking=1 check
+        audit_adapt_cmd package_docker_inventory dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' 'docker*' 'containerd*' 'runc'
+        if has apt-cache; then
+          audit_adapt_cmd package_docker_candidates bash -c 'apt-cache policy docker.io docker-ce containerd containerd.io | awk "/^[^[:space:]].*:$/ || /^[[:space:]]+(Installed|Candidate):/"'
+        fi
+        if has apt-get && has dpkg-query; then
+          audit_adapt_cmd package_docker_simulation bash -c 'if dpkg-query -W -f="\${db:Status-Abbrev}" docker-ce 2>/dev/null | grep -q "^ii"; then apt-get -s -o Debug::NoLocking=1 install docker.io; else echo "Not applicable: Docker CE not installed"; fi'
+          echo "ADAPT_NOTE alternate Docker package simulation only: Remv rows are hypothetical, never executed; not proof of an installer failure"
+        fi
+        for f in /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log; do
+          [ -r "$f" ] && [ -f "$f" ] || continue
+          audit_adapt_cmd package_log_sample bash -c 'tail -n 180 "$1" | grep -Ei "^(Start-Date|End-Date|Error:|E:|W:|dpkg: error)|unmet dependencies|could not get lock|failed to fetch|unable to locate package|no installation candidate|no space left on device" | tail -n 30; exit 0' bash "$f"
+        done
+      elif has rpm; then
+        audit_adapt_cmd package_rpm_runtime rpm -q docker-ce docker-ce-cli moby-engine containerd.io containerd runc
+        if has dnf; then audit_adapt_cmd package_rpm_check dnf -C check --dependencies
+        elif has yum; then audit_adapt_cmd package_rpm_check yum -C check dependencies; fi
+      else echo "ADAPT_CHECK id=package_manager status=SKIPPED reason=unsupported_manager"; fi
+      echo "ADAPT_NOTE no metadata refresh or package transaction performed; inspect actual installer log for exact failed command"
+      ;;
+    docker)
+      if has docker && [ -S /var/run/docker.sock ]; then
+        audit_adapt_cmd docker_version env -u DOCKER_HOST -u DOCKER_CONTEXT docker -H unix:///var/run/docker.sock version --format '{{.Server.Version}}'
+        audit_adapt_cmd docker_status env -u DOCKER_HOST -u DOCKER_CONTEXT docker -H unix:///var/run/docker.sock ps -a --format '{{.Names}}\t{{.Status}}'
+        audit_adapt_cmd docker_disk env -u DOCKER_HOST -u DOCKER_CONTEXT docker -H unix:///var/run/docker.sock system df
+        if audit_systemd; then audit_adapt_cmd docker_journal journalctl -b -u docker.service -u containerd.service --no-pager -n 35 -o short-iso; fi
+      else echo "ADAPT_CHECK id=docker_local_api status=SKIPPED reason=no_local_socket_or_client"; fi
+      echo "ADAPT_NOTE local API only; registry reachability, image pull, container creation and application installation not tested"
+      ;;
+    database)
+      bin=$(audit_bin /www/server/mysql/bin/mariadb /www/server/mysql/bin/mysql mariadb mysql || true)
+      if [ -n "$bin" ]; then
+        audit_adapt_cmd db_status "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Threads_running','Max_used_connections','Aborted_connects','Innodb_row_lock_current_waits','Innodb_row_lock_waits','Innodb_row_lock_time','Slow_queries','Uptime')"
+        audit_adapt_cmd db_limits "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('max_connections','innodb_lock_wait_timeout','wait_timeout','max_allowed_packet')"
+        # Select only an advertised fixed table. Capture a bounded read once.
+        local tables="" discovery=""
+        # This command executes in a subshell, so account for it in the parent.
+        if ((AUDIT_ADAPT_DEADLINE-SECONDS>2 && AUDIT_ADAPT_COUNT<AUDIT_ADAPT_MAX_COMMANDS)) && has timeout; then
+          discovery=$(audit_adapt_cmd db_waits_discovery "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SELECT CONCAT(LOWER(TABLE_SCHEMA),'.',LOWER(TABLE_NAME)) FROM information_schema.TABLES WHERE (TABLE_SCHEMA='information_schema' AND TABLE_NAME='INNODB_LOCK_WAITS') OR (TABLE_SCHEMA='performance_schema' AND TABLE_NAME='data_lock_waits')")
+          if grep -q '^ADAPT_COMMAND id=db_waits_discovery:' <<< "$discovery"; then ((AUDIT_ADAPT_COUNT+=1)); fi
+          printf '%s\n' "$discovery"
+          if grep -Fqx 'ADAPT_CHECK id=db_waits_discovery status=OK' <<< "$discovery"; then tables=$(sed -n 's/^ADAPT_DATA //p' <<< "$discovery"); fi
+        fi
+        if grep -Fqx information_schema.innodb_lock_waits <<< "$tables"; then
+          audit_adapt_cmd db_waits_legacy "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SELECT COUNT(*) AS lock_waits FROM information_schema.INNODB_LOCK_WAITS"
+        elif grep -Fqx performance_schema.data_lock_waits <<< "$tables"; then
+          audit_adapt_cmd db_waits_modern "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SELECT COUNT(*) AS lock_waits FROM performance_schema.data_lock_waits"
+        else echo "ADAPT_CHECK id=db_waits status=SKIPPED reason=table_unavailable_or_budget"; fi
+        echo "ADAPT_NOTE db lock-wait table availability depends on DB version/privileges; cumulative counters are not current rates."
+      else echo "ADAPT_CHECK id=db_status status=SKIPPED reason=missing_client"; fi
+      ;;
+    resources)
+      audit_adapt_cmd repeat_vmstat vmstat 1 6
+      audit_adapt_cmd cpu_process_samples pidstat -u -r -d 1 3
+      audit_adapt_cmd repeat_iostat iostat -xz 1 3
+      audit_adapt_cmd resource_processes ps -eo pid,user,comm,state,pcpu,pmem,rss --sort=-rss
+      audit_adapt_cmd file_handles cat /proc/sys/fs/file-nr
+      ;;
+    disk)
+      audit_adapt_cmd disk_blocks df -l -P
+      audit_adapt_cmd disk_inodes df -l -Pi
+      # Only metadata for deleted open files, not paths or process arguments.
+      audit_adapt_cmd deleted_open lsof -nP -a +L1 -Fpcfs
+      # Potentially expensive scans run at reduced priority and under deadline.
+      while IFS= read -r f; do
+        [ -d "$f" ] || continue
+        audit_adapt_cmd disk_top bash -c 'set -o pipefail; if command -v ionice >/dev/null 2>&1; then ionice -c3 nice -n 19 du -x -d1 "$1"; else nice -n 19 du -x -d1 "$1"; fi | sort -nr | sed -n "1,25p"' bash "$f"
+        audit_adapt_cmd inode_top bash -c 'set -o pipefail; if command -v ionice >/dev/null 2>&1; then ionice -c3 nice -n 19 du --inodes -x -d1 "$1"; else nice -n 19 du --inodes -x -d1 "$1"; fi | sort -nr | sed -n "1,25p"' bash "$f"
+      done < <(audit_disk_scan_targets "${AUDIT_ADAPT_PRIMARY:-/dev/null}")
+      ;;
+    network)
+      audit_adapt_cmd net_interfaces ip -s link
+      audit_adapt_cmd net_routes4 ip -4 route show
+      audit_adapt_cmd net_routes6 ip -6 route show
+      audit_adapt_cmd net_sockets ss -s
+      audit_adapt_cmd net_counters_before cat /proc/net/snmp /proc/net/netstat
+      if ((AUDIT_ADAPT_DEADLINE-SECONDS>3)); then audit_adapt_cmd net_sample_wait sleep 2; fi
+      audit_adapt_cmd net_counters_after cat /proc/net/snmp /proc/net/netstat
+      audit_adapt_cmd net_conntrack cat /proc/sys/net/netfilter/nf_conntrack_count /proc/sys/net/netfilter/nf_conntrack_max
+      echo "ADAPT_NOTE kernel counter deltas are aggregate observations; no per-destination or external reachability conclusion."
+      ;;
+    history)
+      if audit_systemd; then audit_adapt_cmd recent_boot_errors journalctl -b -p err --no-pager -n 40 -o short-iso; fi
+      # sar snapshots may belong to a prior month; show mtime and header.
+      if has sar; then
+        for day in "$(date +%d)" "$(date -d yesterday +%d 2>/dev/null || true)"; do
+          [[ "$day" =~ ^[0-9]{2}$ ]] || continue
+          file=""
+          for f in "/var/log/sa/sa$day" "/var/log/sysstat/sa$day"; do [ -r "$f" ] && { file="$f"; break; }; done
+          [ -n "$file" ] || continue
+          audit_adapt_cmd sar_metadata stat -c '%n mtime=%y' "$file"
+          audit_adapt_cmd sar_cpu sar -u -f "$file" -s 00:00:00
+          audit_adapt_cmd sar_load sar -q -f "$file" -s 00:00:00
+          audit_adapt_cmd sar_memory sar -r -f "$file" -s 00:00:00
+        done
+      else echo "ADAPT_CHECK id=sar_history status=SKIPPED reason=missing_tool"; fi
+      ;;
+    ssh)
+      audit_adapt_cmd ssh_listeners ss -lntp
+      audit_adapt_cmd ssh_config sshd -t
+      if audit_systemd; then audit_adapt_cmd ssh_state systemctl show ssh.service sshd.service -p Id -p ActiveState -p SubState -p Result; fi
+      audit_adapt_cmd ssh_firewall iptables -S INPUT
+      audit_adapt_cmd ssh_bans fail2ban-client status sshd
+      ;;
+    tls)
+      # Primary audit handles per-domain SNI and panel TLS. Do not make
+      # unexpected external requests or invoke certificate renewal.
+      audit_adapt_cmd tls_client openssl version
+      audit_adapt_cmd tls_listeners ss -lntp
+      if audit_systemd; then audit_adapt_cmd tls_timers systemctl list-timers --all --no-pager; fi
+      tls_domain="$AUDIT_DOMAIN"; tls_port=443
+      if [ -z "$tls_domain" ] && [ -n "${AUDIT_ADAPT_PRIMARY:-}" ]; then
+        tls_domain=$(awk '/^## /{sec=$0} sec~/WEB STACK/&&/^SITE RESULT /&&/TLS_FAILURE/{print $3;exit}' "$AUDIT_ADAPT_PRIMARY")
+      fi
+      if [ -z "$tls_domain" ] && [ -n "$AUDIT_PANEL_HOST" ] && [ -n "$AUDIT_PANEL_PORT" ]; then tls_domain="$AUDIT_PANEL_HOST"; tls_port="$AUDIT_PANEL_PORT"; fi
+      if [ "${SKIP_HTTP:-0}" = 1 ]; then echo "ADAPT_CHECK id=tls_certificate status=SKIPPED reason=skip_http"
+      elif ! audit_domain_ok "$tls_domain"; then echo "ADAPT_CHECK id=tls_certificate status=SKIPPED reason=no_known_hostname"
+      elif ! has openssl || ! has ss; then echo "ADAPT_CHECK id=tls_certificate status=SKIPPED reason=missing_tool"
+      else
+        # Resolve no external DNS. Only probe a unique local IPv4 listener with
+        # the known hostname as SNI; never guess among multiple interfaces.
+        audit_adapt_cmd tls_certificate bash -c '
+          set -o pipefail
+          host="$1"; port="$2"; wild=0
+          declare -A addrset=()
+          while read -r state rq sq bind rest; do
+            [[ "$bind" == *:"$port" ]] || continue
+            addr=${bind%:*}
+            if [[ "$addr" == "*" || "$addr" == 0.0.0.0 ]]; then wild=1
+            elif [[ "$addr" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then addrset[$addr]=1; fi
+          done < <(ss -H -lnt)
+          addr=""
+          if (("${#addrset[@]}"==1)); then for a in "${!addrset[@]}"; do addr="$a"; done
+          elif (("${#addrset[@]}"==0 && wild)); then addr=127.0.0.1; fi
+          if [ -z "$addr" ]; then echo "No unique local IPv4 listener; certificate probe unavailable"; exit 3; fi
+          printf "Local certificate candidate: %s via %s:%s (metadata only)\n" "$host" "$addr" "$port"
+          openssl s_client -connect "$addr:$port" -servername "$host" </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+        ' bash "$tls_domain" "$tls_port"
+      fi
+      echo "ADAPT_NOTE Local certificate metadata does not verify external routing, chain trust or hostname; see primary HTTP/TLS evidence."
+      ;;
+  esac
+}
+
+# Facts from recognized successful checks; sampled historical logs only
+# trigger further read-only checks, never prove current causation.
+audit_adapt_facts() {
+  LC_ALL=C awk '
+    function clear( k){for(k in row)delete row[k];nr=0}
+    function val(key, i,a){for(i=1;i<=NF;i++){split($i,a,"=");if(a[1]==key)return a[2]}return ""}
+    function emit(k,v){printf "ADAPT_FACT %s=%s\n",k,v}
+    function trigger(k,why){if(!tr[k]++)printf "ADAPT_TRIGGER module=%s reason=%s\n",k,why}
+    function procnet(phase, i,key,h,v,n,j){
+      for(i=1;i<nr;i++){
+        n=split(row[i],h,/[[:space:]]+/)
+        if(h[1]!="Tcp:" && h[1]!="TcpExt:" && h[1]!="Ip:")continue
+        if(h[2]~/^[0-9]+$/)continue
+        split(row[i+1],v,/[[:space:]]+/)
+        if(v[1]!=h[1] || v[2]!~/^[0-9]+$/)continue
+        for(j=2;j<=n;j++){
+          key=h[1] h[j]
+          if(key~/^Tcp:(RetransSegs|OutSegs|InErrs|AttemptFails|EstabResets)$|^TcpExt:(ListenDrops|ListenOverflows|TCPTimeouts|TCPBacklogDrop)$|^Ip:(InDiscards|OutDiscards)$/){
+            if(v[j]!~/^[0-9]+$/)continue
+            if(phase=="before")base[key]=v[j]+0
+            else if(key in base && v[j]+0>=base[key])emit("net_delta_" key,v[j]-base[key])
+          }
+        }
+      }
+    }
+    function finish(id, i,a,x,rows,busy,io,steal,mutex,worker,db,seenid,loaded){
+      if(id=="sem_limits"){for(i=1;i<=nr;i++)if(row[i]~/^kernel.sem = [[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+/){split(row[i],a,/[[:space:]]+/);emit("sem_limits",a[3] "/" a[4] "/" a[5] "/" a[6])}}
+      if(id=="sem_usage"){for(i=1;i<=nr;i++)if(row[i]~/^used arrays = [0-9]+$/){split(row[i],a," ");emit("sem_arrays",a[4])}else if(row[i]~/^allocated semaphores = [0-9]+$/){split(row[i],a," ");emit("sem_allocated",a[4])}}
+      if(id=="apache_state_httpd"||id=="apache_state_apache2"){
+        seenid=id;sub(/^apache_state_/,"",seenid);loaded=0
+        for(i=1;i<=nr;i++)if(row[i]=="LoadState=loaded")loaded=1
+        if(loaded)for(i=1;i<=nr;i++)if(row[i]~/^(ActiveState|SubState|Result)=[a-z-]+$/)emit("service_" seenid ".service",row[i])
+      }
+      if(id=="db_status"||id=="db_limits"){
+        for(i=1;i<=nr;i++){split(row[i],a,/[[:space:]]+/);if(a[1]~/^(Threads_connected|Threads_running|Max_used_connections|Innodb_row_lock_current_waits|Innodb_row_lock_waits|Innodb_row_lock_time|Slow_queries|max_connections|max_allowed_packet|Uptime)$/&&a[2]~/^[0-9]+$/)emit("db_" a[1],a[2])}
+      }
+      if(id=="db_waits_legacy"||id=="db_waits_modern"){if(nr==1&&row[1]~/^[0-9]+$/)emit(id,row[1])}
+      if(id=="repeat_vmstat"){
+        for(i=1;i<=nr;i++){x=row[i];sub(/^[[:space:]]+/,"",x);split(x,a,/[[:space:]]+/);if(a[1]!~/^[0-9]+$/||a[17]!~/^[0-9]+$/)continue;if(++rows==1)continue;busy+=a[13]+a[14];io+=a[16];steal+=a[17]}
+        if(rows>1)printf "ADAPT_FACT repeat_cpu_samples=%d busy_avg=%.1f iowait_avg=%.1f steal_avg=%.1f\n",rows-1,busy/(rows-1),io/(rows-1),steal/(rows-1)
+      }
+      if(id=="net_counters_before")procnet("before")
+      if(id=="net_counters_after"&&wait_ok)procnet("after")
+      if(id=="net_sample_wait")wait_ok=1
+      if(id=="web_error_sample"||id=="web_journal"){
+        for(i=1;i<=nr;i++){x=tolower(row[i]);if(x~/ah00023|ah01760|couldn.t create.*mutex/)mutex++;if(x~/max_children|server reached maxrequestworkers/)worker++;if(x~/too many connections|lock wait timeout|mysql server has gone away|sqlstate.*(2002|2006|1040)|error establishing a database connection/)db++}
+        if(mutex){emit("web_sample_mutex",mutex);trigger("ipc","sampled mutex/startup error")}
+        if(worker){emit("web_sample_worker_capacity",worker);trigger("resources","sampled worker saturation")}
+        if(db){emit("web_sample_database_error",db);trigger("database","sampled DB error in web logs")}
+      }
+    }
+    /^ADAPT_COMMAND id=/{clear();id=$2;sub(/^id=/,"",id);sub(/:$/,"",id);next}
+    /^ADAPT_CHECK id=/{if(val("status")=="OK"&&val("id")==id)finish(id);clear();id="";next}
+    /^ADAPT_DATA / && id!="" && nr<50 {row[++nr]=substr($0,12)}
+  ' "$1"
+}
+
+audit_adaptive() {
+  local plan="$1" module reason index=0 key entry
+  local AUDIT_ADAPT_PRIMARY="${2:-}"
+  local AUDIT_ADAPT_DEADLINE=$((SECONDS+AUDIT_ADAPT_BUDGET)) AUDIT_ADAPT_COUNT=0
+  local modules=0
+  local -a queue=() reasons=()
+  local -A queued=()
+  sep "INCIDENT — ADAPTIVE DIAGNOSTICS"
+  echo "ADAPT_POLICY mode=$AUDIT_MODE budget=${AUDIT_ADAPT_BUDGET}s command_timeout=${AUDIT_ADAPT_TIMEOUT}s command_cap=$AUDIT_ADAPT_MAX_COMMANDS module_cap=$AUDIT_ADAPT_MAX_MODULES"
+  if [ "$AUDIT_MODE" = quick ]; then echo "ADAPT_NOTE quick mode: adaptive phase not executed"; return 0; fi
+  while IFS=$'\t' read -r module reason; do
+    [[ "$module" =~ ^(ipc|web|database|resources|disk|network|history|ssh|tls|packages|docker)$ ]] || continue
+    [ -z "${queued[$module]+x}" ] || continue
+    queued[$module]=1; queue+=("$module"); reasons+=("$reason")
+  done < "$plan"
+  if [ "${#queue[@]}" = 0 ]; then echo "ADAPT_NOTE no rule triggered; not proof of health"; return 0; fi
+  while ((index<${#queue[@]})); do
+    module=${queue[index]}; reason=${reasons[index]}; ((index+=1))
+    printf 'ADAPT_PLAN module=%s reason=%s\n' "$module" "$reason"
+    if ((modules>=AUDIT_ADAPT_MAX_MODULES || SECONDS>=AUDIT_ADAPT_DEADLINE || AUDIT_ADAPT_COUNT>=AUDIT_ADAPT_MAX_COMMANDS)); then
+      printf 'ADAPT_MODULE module=%s status=SKIPPED reason=budget\n' "$module"; continue
+    fi
+    ((modules+=1))
+    printf 'ADAPT_MODULE module=%s status=START\n' "$module"
+    audit_adapt_module "$module" > "$AUDIT_TMP/adapt-module" 2>&1
+    cat "$AUDIT_TMP/adapt-module"
+    audit_adapt_facts "$AUDIT_TMP/adapt-module" > "$AUDIT_TMP/adapt-facts"
+    cat "$AUDIT_TMP/adapt-facts"
+    while IFS= read -r entry; do
+      if [[ "$entry" =~ ^ADAPT_TRIGGER[[:space:]]module=(ipc|web|database|resources|disk|network|history|ssh|tls|packages|docker)[[:space:]]reason= ]]; then
+        key="${BASH_REMATCH[1]}"
+        [ -z "${queued[$key]+x}" ] || continue
+        queued[$key]=1; queue+=("$key"); reasons+=("follow-up from $module: ${entry#*reason=}")
+      fi
+    done < "$AUDIT_TMP/adapt-facts"
+    rm -f -- "$AUDIT_TMP/adapt-module" "$AUDIT_TMP/adapt-facts"
+    printf 'ADAPT_MODULE module=%s status=END (inspect individual checks)\n' "$module"
+  done
+  printf 'ADAPT_TOTAL modules_started=%s commands_started=%s\n' "$modules" "$AUDIT_ADAPT_COUNT"
+}
+
+# Evidence summary is additive. Rules are conservative: historic log samples
+# are not treated as fresh incidents, absence of evidence is not healthy.
+audit_incident_summary() {
+  LC_ALL=C awk -v mode="$AUDIT_MODE" -v rc="$2" '
+    function val(key, i,a){for(i=1;i<=NF;i++){split($i,a,"=");if(a[1]==key)return a[2]}return ""}
+    function pct(x,a){split(x,a,"/");return a[2]>0?100*a[1]/a[2]:-1}
+    function finding(id,sev,confidence,msg){n++;printf "DIAG_FINDING id=%s severity=%s confidence=%s: %s\n",id,sev,confidence,msg}
+    function evidence(id,source,msg){printf "DIAG_EVIDENCE id=%s source=%s: %s\n",id,source,msg}
+    function missing(id,msg){printf "DIAG_MISSING id=%s: %s\n",id,msg}
+    /^## /{sec=$0;svc="";next}
+    sec ~ /IPC \/ KERNEL/ && /^IPC_SEM /{arr=val("arrays");sems=val("semaphores");ipc=1}
+    sec ~ /IPC \/ KERNEL/ && /^IPC_LOG / && val("mutex_signals")+0>0 {mutex+=val("mutex_signals")}
+    sec ~ /IPC \/ KERNEL/ && /^IPC_OWNER_NAME / && val("owner")=="apache"{apache_owner=val("arrays")}
+    sec ~ /SERVICES \/ AUTOSTART/ && /^--- [A-Za-z0-9@_.-]+\.service ---$/ {svc=$2;next}
+    sec ~ /SERVICES \/ AUTOSTART/ && /^ActiveState=/ && svc~/^(httpd|apache2)\.service$/ {if($0=="ActiveState=active")apache_active=1;else if($0=="ActiveState=failed")apache_bad=1}
+    sec ~ /SERVICES \/ AUTOSTART/ && /^SERVICE_FINDING /{services++;if($2~/^(httpd|apache2)\./)apache_bad=1}
+    sec ~ /WEB STACK/ && /^SITE RESULT /{sites++;if($0~/=(5[0-9][0-9]|000|ORIGIN_UNKNOWN)([\/ ]|$)|FAILURE|TIMEOUT/||($0~/http=NO_LISTENER/&&$0~/https=NO_LISTENER/)) {badsite++;if(badsite<=5)site[badsite]=$0};if($0~/NOT_CHECKED/)site_skip++}
+    sec ~ /WEB STACK/ && /=> NO MATCHING LISTENER|=> NO UNIX SOCKET|=> SOCKET EXISTS BUT NOT LISTENING/ {backends++}
+    sec ~ /PACKAGE MANAGER/ && /^PACKAGE_STATE / {if($0~/status=(needs_review|error|busy)( |$)/){pkg++;if(pkg<=5)pk[pkg]=$0}else if($0~/status=unavailable/)pkg_skip++}
+    sec ~ /PACKAGE MANAGER/ && /^PACKAGE_LOCK / {locks++}
+    sec ~ /^## DOCKER$/ && /^DOCKER_STATE / {docker_state=$0;if($0~/status=(error|timeout)( |$)/)docker_bad=1}
+    sec ~ /^## DOCKER$/ && /^DOCKER_PROBLEMS count=/ {docker_problems=val("count")+0}
+    sec ~ /LIVE LOAD/ && /^LIVE_CGROUP / {cg=$0;if(val("cpu_quota_pct")+0>=80||val("mem_working_pct")+0>=85||val("pids_pct")+0>=80)cg_pressure=1;cg_oom=val("oom_kill_total")+0;cg_oom_delta=val("oom_kill_delta")+0}
+    sec ~ /LIVE LOAD/ && /^LIVE_CPU / && val("samples")+0>0 {cpu=val("busy_avg")+0;io=val("iowait_avg")+0;steal=val("steal_avg")+0;blocked=val("blocked_avg")+0;cpu_seen=1;cpu_line=$0}
+    sec ~ /LIVE LOAD/ && /total.*used.*free.*available/{mem_header=1}
+    sec ~ /LIVE LOAD/ && /^Mem:/ && mem_header && NF>=7 && $2>0 && $NF~/^[0-9]+$/ {mem_seen=1;mem_pct=100*$NF/$2;mem_line=$0}
+    sec ~ /LIVE LOAD/ && /^DB_ACTIVITY db=/ && $0!~/command=Sleep / && tolower($0)~/state=.*(lock|waiting for)/ {dbwait++;if(dbwait<=3)db[dbwait]=$0}
+    sec ~ /LIVE LOAD/ && /^DB_LOCK_CURRENT [0-9]+$/ {db_primary=$2}
+    sec ~ /STORAGE \/ MEMORY|DISK \/ INODES/ && /^\[!\] (filesystem|inode usage)/ {disk++;if($0~/inode usage/)inode++;else blocks++;if(disk<=8)dl[disk]=$0}
+    sec ~ /IPC \/ KERNEL/ && /^KERNEL_FINDING / {kernel++;if(kernel<=3)kl[kernel]=$0}
+    sec ~ /CONTROL PANEL/ && /^PANEL / && $0~/\[TIMEOUT\]|\[CONNECT FAILURE\]|\[TLS FAILURE\]|HTTP 5[0-9][0-9]/ {if($0~/ TLS_VERIFY /&&$0~/\[TLS FAILURE\]/)panel_tls++;else panel++}
+    sec ~ /WEB \/ PHP \/ DB ERROR/ && /^APP_ERROR / && val("category")~/^(database_global_packet_denied|database_privilege|database_auth|database_missing_table|database_connection|database_query|database_corruption)$/ {app_db++;if(app_db<=8)app_db_rows[app_db]="domain=" val("domain") " category=" val("category") " sampled_lines=" val("count");if(val("category")=="database_global_packet_denied")app_packet++}
+    sec ~ /WEB STACK/ && /^APP_FINDING / && /WordPress REST pretty path=/ {rest++;if(rest<=5)rest_rows[rest]=$0}
+    sec ~ /WEB STACK/ && /^APP_SUMMARY / {app_cap=val("cap")+0}
+    sec ~ /WEB STACK/ && /^APP_ROUTE / && /NOT CHECKED/ {app_route_missing++}
+    sec ~ /WEB \/ PHP \/ DB ERROR/ && /^APP_DB_PACKET / && val("requested_max_bytes")~/^[0-9]+$/ {if(val("requested_max_bytes")+0>packet_requested)packet_requested=val("requested_max_bytes")+0}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT db_max_allowed_packet=[0-9]+$/ {packet_current=val("db_max_allowed_packet")}
+    sec ~ /BOOT HISTORY/ && /Out of memory: Killed process|oom-kill/ {oom++}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_MODULE / {if(val("status")=="START")started++;else if(val("status")=="END")ended++;else if(val("status")=="SKIPPED")mskip++}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_CHECK / {st=val("status");if(st=="OK")ok++;else if(st=="SKIPPED")skip++;else if(st=="ERROR"||st=="TIMEOUT")err++}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT sem_arrays=[0-9]+$/ {sem_now=val("sem_arrays")}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT sem_allocated=[0-9]+$/ {sem_alloc_now=val("sem_allocated")}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT sem_limits=/ {split(val("sem_limits"),sl,"/");sem_limit_now=sl[4];sem_total_limit_now=sl[2]}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT service_(httpd|apache2)\.service=ActiveState=active$/ {apache_now_active=1}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT db_Innodb_row_lock_current_waits=[0-9]+$/ {db_now=val("db_Innodb_row_lock_current_waits")}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT db_waits_(legacy|modern)=[0-9]+$/ {split($2,a,"=");if(a[2]+0>lock_rows)lock_rows=a[2]+0;lock_seen=1}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT repeat_cpu_samples=/ {repeat_cpu=$0}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT web_sample_worker_capacity=[0-9]+$/ {worker_samples+=val("web_sample_worker_capacity")}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT web_sample_database_error=[0-9]+$/ {db_error_samples+=val("web_sample_database_error")}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT net_delta_/ {split($2,a,"=");if(a[2]+0>0&&a[1]!~/OutSegs$/){net_count++;if(net_count<=5)net[net_count]=$2}}
+    END {
+      print "===================================================="
+      print "## INCIDENT SUMMARY / EVIDENCE AND COVERAGE"
+      print "===================================================="
+      print "DIAG_POLICY mode=" mode " hypotheses are rule-based; source data follow; no automatic repairs"
+      if(ipc && (pct(arr)>=75||pct(sems)>=75)){
+        finding("ipc_capacity",(pct(arr)>=90||pct(sems)>=90)?"CRITICAL":"WARNING","observed","Semaphore capacity pressure in current namespace")
+        evidence("ipc_capacity","IPC","arrays=" arr " semaphores=" sems)
+        if(apache_owner!="")evidence("ipc_capacity","IPC","Apache-owned arrays=" apache_owner)
+        if(sem_now!=""&&sem_limit_now>0)evidence("ipc_capacity","ADAPTIVE","repeat arrays=" sem_now "/" sem_limit_now)
+        if(apache_bad&&!apache_active&&!apache_now_active&&mutex&&(pct(arr)>=90||pct(sems)>=90)){
+          if(sem_now!=""&&sem_alloc_now!=""&&sem_limit_now>0&&sem_total_limit_now>0&&100*sem_now/sem_limit_now<75&&100*sem_alloc_now/sem_total_limit_now<75){finding("apache_ipc_changed","WARNING","hypothesis","Primary IPC array pressure no longer present in repeat sample; state changed during audit")}
+          else {
+          finding("apache_ipc","CRITICAL","high-hypothesis","Apache startup failure consistent with IPC exhaustion")
+          evidence("apache_ipc","SERVICES","Apache failed or restarting")
+          evidence("apache_ipc","IPC","high capacity plus sampled mutex signals=" mutex)
+          if(backends)evidence("apache_ipc","WEB","missing upstream listeners observed; association with Apache must be checked")
+          missing("apache_ipc","Verify current ownership and service-specific errors; do not remove IPC solely from this report")
+          }
+        }else if(apache_active||apache_now_active)evidence("ipc_capacity","SERVICES","Apache active in at least one snapshot; do not infer a persistent Apache outage")
+        else missing("ipc_capacity","Current service-specific startup error and ownership needed to attribute failure")
+      }
+      if(pkg||locks){finding("package_manager","WARNING","observed","Package state needs review or a lock was observed; not proof of a failed installer");for(i=1;i<=pkg&&i<=5;i++)evidence("package_manager","PACKAGE",pk[i]);if(locks)evidence("package_manager","PACKAGE","lock rows=" locks " (may be normal package activity)");missing("package_manager","Check exact installer command, current repository access and package transaction logs")}
+      if(docker_bad||docker_problems){finding("docker_health","WARNING","observed","Local Docker API or reported container state requires attention");if(docker_state!="")evidence("docker_health","DOCKER",docker_state);if(docker_problems)evidence("docker_health","DOCKER","restarting/unhealthy containers=" docker_problems);missing("docker_health","Registry access and successful container creation not tested")}
+      if(pkg_skip)print "DIAG_MISSING packages: package check unavailable or timed out"
+      if(docker_state~/status=unavailable/)print "DIAG_MISSING docker: standard local daemon socket unavailable; rootless/custom endpoint not checked"
+      if(services){finding("service_state","HIGH","observed","Service failure/restart loop detected");evidence("service_state","SERVICES","findings=" services)}
+      if(backends||badsite){finding("web_health","HIGH","observed","Site/upstream checks require attention; root cause not established");evidence("web_health","WEB","bad site rows=" badsite+0 " missing upstream rows=" backends+0);for(i=1;i<=badsite&&i<=5;i++)evidence("web_health","WEB",site[i]);missing("web_health","Check vhost mapping, backend response, and current application errors")}
+      if(cpu_seen&&(cpu>=80||io>=15||steal>=10||blocked>=1)){finding("runtime_pressure","WARNING","observed","Short CPU/IO sample exceeds heuristic threshold");evidence("runtime_pressure","LIVE",cpu_line);missing("runtime_pressure","Compare repeated samples, process metrics and historical workload")}
+      if(cg_oom){finding("cgroup_oom",cg_oom_delta>0?"CRITICAL":"WARNING",cg_oom_delta>0?"observed":"historical","OOM kills recorded in visible cgroup; lifetime counter is not incident timestamp");evidence("cgroup_oom","LIVE",cg);missing("cgroup_oom","Identify killed process and timing; no automatic SWAP changes")}
+      if(cg_pressure){finding("cgroup_pressure","WARNING","observed","Visible cgroup CPU quota, memory working set or PID utilization exceeds threshold");evidence("cgroup_pressure","LIVE",cg);missing("cgroup_pressure","Compare repeated samples and ancestor limits; host totals alone do not describe VPS limits")}
+      if(mem_seen&&mem_pct<10){finding("memory_pressure","WARNING","observed","Available memory below 10 percent in primary sample");evidence("memory_pressure","LIVE",mem_line);missing("memory_pressure","Compare memory pressure over time and cgroup/service limits; no automatic SWAP changes")}
+      if(dbwait||db_primary+0>0||db_now+0>0||lock_rows>0){finding("database_waits","WARNING","hypothesis","Database wait states/lock rows observed; not proof of cause of site failure");for(i=1;i<=dbwait&&i<=3;i++)evidence("database_waits","LIVE",db[i]);if(db_primary!="")evidence("database_waits","LIVE","current InnoDB row lock waits=" db_primary);if(db_now!="")evidence("database_waits","ADAPTIVE","current InnoDB row lock waits=" db_now);if(lock_seen)evidence("database_waits","ADAPTIVE","lock wait table rows=" lock_rows+0);missing("database_waits","Correlate current lock counts with affected application and timing")}
+      if(worker_samples){finding("web_worker_capacity","WARNING","historical","Worker-capacity signals in bounded web logs");evidence("web_worker_capacity","ADAPTIVE","sampled lines=" worker_samples);missing("web_worker_capacity","Current pool/worker counts and timestamps needed to attribute outage")}
+      if((badsite||backends)&&(dbwait||db_primary+0>0||db_now+0>0||lock_rows>0))print "DIAG_LINK web_health -> database_waits: co-observed; dependency and event timing must be established before attributing the site failure"
+      if(db_error_samples)print "DIAG_EVIDENCE id=database_waits source=ADAPTIVE: sampled web DB error lines=" db_error_samples " (may be historical)"
+      if(repeat_cpu!="")evidence("runtime_sample","ADAPTIVE",repeat_cpu)
+      if(net_count){finding("network_counters","INFO","observed","Kernel TCP/IP error or retransmit counters increased during short sample");for(i=1;i<=net_count&&i<=5;i++)evidence("network_counters","ADAPTIVE",net[i]);missing("network_counters","Compare rates, interface counters and external endpoint measurements before attributing packet loss")}
+      if(disk){finding("storage_pressure","HIGH","observed","Filesystem or inode pressure");evidence("storage_pressure","STORAGE","block warnings=" blocks+0 " inode warnings=" inode+0);for(i=1;i<=disk&&i<=8;i++)evidence("storage_pressure","STORAGE",dl[i])}
+      if(kernel){finding("kernel_limits","HIGH","observed","Kernel capacity warning");for(i=1;i<=kernel&&i<=3;i++)evidence("kernel_limits","IPC",kl[i])}
+      if(panel){finding("panel_response","WARNING","observed","Panel HTTP/TLS transport or server error");evidence("panel_response","PANEL","affected probe rows=" panel);missing("panel_response","Verify local response and configured panel hostname")}
+      if(panel_tls){finding("panel_tls_verification","WARNING","observed","Panel certificate verification failed; not proof of panel outage");evidence("panel_tls_verification","PANEL","affected verification rows=" panel_tls);missing("panel_tls_verification","Check certificate trust and configured hostname; compare local HTTP response")}
+      if(app_db){finding("application_database_errors","WARNING","historical","Database errors in bounded application/database log samples");for(i=1;i<=app_db&&i<=8;i++)evidence("application_database_errors","APP_LOG",app_db_rows[i]);missing("application_database_errors","Verify timestamps, current DB state and affected operation; not proof of current outage")}
+      if(app_packet||packet_requested){
+        finding("database_global_packet_denied","WARNING","historical","Application attempted a privileged global max_allowed_packet change")
+        if(app_packet)evidence("database_global_packet_denied","APP_LOG","affected source rows=" app_packet)
+        if(packet_requested>0)evidence("database_global_packet_denied","APP_LOG",sprintf("sampled requested maximum bytes=%.0f",packet_requested))
+        if(packet_current!=""){
+          evidence("database_global_packet_denied","ADAPTIVE","current global max_allowed_packet bytes=" packet_current)
+          if(packet_requested>0)evidence("database_global_packet_denied","COMPARISON",(packet_current+0<packet_requested?"current limit below sampled requested maximum":"current limit meets or exceeds sampled requested maximum"))
+        }
+        missing("database_global_packet_denied","Verify application requirements and restore outcome; do not grant SUPER or change global settings automatically")
+      }
+      if(rest){finding("wordpress_rest_routing","WARNING","observed","WordPress REST path and query endpoint responses differ");for(i=1;i<=rest&&i<=5;i++)evidence("wordpress_rest_routing","WEB",rest_rows[i]);missing("wordpress_rest_routing","Inspect routing, cache and intentional access restrictions; HTTP content type is not full functional verification")}
+      if(oom){finding("historical_oom","WARNING","historical","OOM-related lines in retained boot logs");evidence("historical_oom","BOOT","matching lines=" oom " (not unique events)")}
+      if(!n)print "DIAG_NOTE No configured rule matched available evidence; not a clean bill of health."
+      printf "DIAG_COVERAGE primary_exit=%s ipc_sample=%s cpu_sample=%s sites=%d sites_not_checked=%d app_routes_skipped_by_cap=%d app_route_probes_not_checked=%d adaptive_started=%d adaptive_ended=%d adaptive_modules_skipped=%d checks_ok=%d checks_skipped=%d checks_error_or_timeout=%d\n",rc,ipc?"yes":"no",cpu_seen?"yes":"no",sites,site_skip,app_cap,app_route_missing,started,ended,mskip,ok,skip,err
+      if(rc!=0||skip||err||mskip||site_skip||app_cap||app_route_missing||started!=ended||!ipc||!cpu_seen||mode=="quick")print "DIAG_MISSING coverage: incomplete or intentionally limited checks; see individual statuses and full report."
+      print "DIAG_NOTE Summary is not a substitute for source logs, live verification or administrator judgement."
+      print "===================================================="
+    }' "$1"
+}
+
+audit_quick_primary() {
+  audit_runtime_pressure
+  audit_ipc_pressure
+  sep "INCIDENT — SERVICES / AUTOSTART / RESTART HISTORY"
+  if audit_systemd; then
+    audit_exec systemctl --failed --no-pager
+    local u state
+    for u in nginx httpd apache2 mariadb mysql sshd ssh; do
+      state=$(audit_cmd systemctl show "$u.service" -p LoadState -p ActiveState -p SubState -p Result 2>/dev/null)
+      [[ "$state" == *LoadState=loaded* ]] || continue
+      echo "--- $u.service ---"; printf '%s\n' "$state"
+      if [[ "$state" == *SubState=auto-restart* || "$state" == *ActiveState=failed* ]]; then echo "SERVICE_FINDING $u.service failure or restart loop"; fi
+    done
+  fi
+  sep "INCIDENT — STORAGE / MEMORY PRESSURE"
+  audit_df_warnings blocks
+  audit_df_warnings inode
+  audit_exec df -h /
+  sep "NETWORK — LOCAL PORTS / FIREWALL"
+  audit_exec ss -lntp
+  echo "Quick mode: full inventory, HTTP, network-active, detailed logs and adaptive diagnostics omitted."
+}
+
 main_audit() {
 audit_detect
-echo "SERVER AUDIT REPORT v3.7.0"
+echo "SERVER AUDIT REPORT v4.0.0"
 echo "Bash: $BASH_VERSION (mode=$AUDIT_BASH_MODE)"
 echo "HTTP client pinning: $AUDIT_CURL_MODE"
 echo "History: last $AUDIT_HISTORY_DAYS days, current and previous retained boot; target: ${AUDIT_DOMAIN:-auto}; path: ${AUDIT_PATH:-auto}"
@@ -2171,6 +2826,7 @@ echo "Host: $(hostname)   Date: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
 echo "===================================================="
 
 # ---------- 0. СВОДКА: ЧТО НАЙДЕНО НА СЕРВЕРЕ ----------
+if [ "$AUDIT_MODE" = quick ]; then audit_quick_primary; return 0; fi
 sep "СВОДКА — что установлено (без подробностей, см. разделы ниже)"
 yn() { [ "$2" = "1" ] && echo "  [x] $1" || echo "  [ ] $1"; }
 has_dir_or_cmd() { [ -d "$1" ] && return 0; [ -n "${2:-}" ] && has "$2"; }
@@ -2338,17 +2994,17 @@ echo
 
 # ---------- 3. ДИСК / INODE / LVM ----------
 sep "DISK / INODES"
-run "df -hT"
+run "df -lhT"
 
 echo "--- Занятость диска (предупреждение при >= 90%) ---"
-df -P 2>/dev/null | awk 'NR>1 && $1 !~ /^(tmpfs|devtmpfs|overlay|shm)$/ {
+audit_cmd df -l -P 2>/dev/null | awk 'NR>1 && $1 !~ /^(tmpfs|devtmpfs|overlay|shm)$/ {
   pct = $5; sub(/%/, "", pct);
   printf "%-6s%% %-20s %s\n", pct, $6, $1
   if (pct+0 >= 90) print "[!] ВНИМАНИЕ: " $6 " занято на " pct "% (" $1 ")"
 }'
 echo
 
-run "df -i"
+run "df -li"
 if has lvs; then run "lvs"; run "vgs"; run "pvs"; fi
 if has lsblk; then run "lsblk -f"; fi
 
@@ -2720,26 +3376,31 @@ DOCKER_LOG_MAX_CONTAINERS=8
 DOCKER_LOG_TAIL_LINES=15
 if has docker; then
   sep "DOCKER"
-  run "docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' | head -n 60"
-  echo "--- Restarting/unhealthy containers logs (до $DOCKER_LOG_MAX_CONTAINERS контейнеров, последние $DOCKER_LOG_TAIL_LINES строк каждый) ---"
-  PROBLEM_CONTAINERS=$( { docker ps -a --filter "status=restarting" --format '{{.Names}}'; docker ps --filter "health=unhealthy" --format '{{.Names}}'; } 2>/dev/null | sed '/^$/d' | sort -u)
-  PROBLEM_TOTAL=$(printf '%s\n' "$PROBLEM_CONTAINERS" | grep -c . || true)
-  if [ "$PROBLEM_TOTAL" -gt 0 ]; then
-    printf '%s\n' "$PROBLEM_CONTAINERS" | head -n "$DOCKER_LOG_MAX_CONTAINERS" | while IFS= read -r c; do
-      [ -z "$c" ] && continue
-      echo "[$c]"
-      # uniq схлопывает подряд идущие ПОЛНОСТЬЮ одинаковые строки — не спасает
-      # от спама с разными таймстампами, но границу по числу строк держит tail.
-      docker logs --tail "$DOCKER_LOG_TAIL_LINES" "$c" 2>&1 | uniq
-      echo
-    done
-    if [ "$PROBLEM_TOTAL" -gt "$DOCKER_LOG_MAX_CONTAINERS" ]; then
-      echo "... и ещё $((PROBLEM_TOTAL - DOCKER_LOG_MAX_CONTAINERS)) проблемных контейнер(ов) — логи не показаны, чтобы не раздувать отчёт. Проверьте вручную: docker logs <имя>"
+  if [ -S /var/run/docker.sock ]; then
+    # Always inspect this server's system daemon, never a remote Docker context.
+    DOCKER_ROWS=$(audit_cmd env -u DOCKER_HOST -u DOCKER_CONTEXT docker -H unix:///var/run/docker.sock ps -a --format '{{.Names}}\t{{.Status}}\t{{.Ports}}' 2>&1)
+    DOCKER_RC=$?
+    if [ "$DOCKER_RC" = 0 ]; then
+      echo "DOCKER_STATE check=local_api status=ok"
+      printf 'NAMES\tSTATUS\tPORTS\n'
+      printf '%s\n' "$DOCKER_ROWS" | head -n 60
+      PROBLEM_CONTAINERS=$(printf '%s\n' "$DOCKER_ROWS" | awk -F '\t' '$2~/^Restarting|\(unhealthy\)/ && $1~/^[A-Za-z0-9][A-Za-z0-9_.-]*$/{print $1}')
+      PROBLEM_TOTAL=$(printf '%s\n' "$PROBLEM_CONTAINERS" | grep -c . || true)
+      echo "DOCKER_PROBLEMS count=$PROBLEM_TOTAL"
+      if [ "$PROBLEM_TOTAL" -gt 0 ]; then
+        printf '%s\n' "$PROBLEM_CONTAINERS" | head -n "$DOCKER_LOG_MAX_CONTAINERS" | while IFS= read -r c; do
+          echo "[$c]"
+          audit_cmd env -u DOCKER_HOST -u DOCKER_CONTEXT docker -H unix:///var/run/docker.sock logs --tail "$DOCKER_LOG_TAIL_LINES" "$c" 2>&1 | cut -c1-1000 | uniq
+        done
+      fi
+      audit_exec env -u DOCKER_HOST -u DOCKER_CONTEXT docker -H unix:///var/run/docker.sock system df
+    else
+      if [ "$DOCKER_RC" = 124 ] || [ "$DOCKER_RC" = 137 ]; then echo "DOCKER_STATE check=local_api status=timeout"
+      else echo "DOCKER_STATE check=local_api status=error"; fi
+      printf '%s\n' "$DOCKER_ROWS" | head -n 12
     fi
-  else
-    echo "Нет контейнеров в состоянии restarting/unhealthy."
-  fi
-  run "docker system df"
+  else echo "DOCKER_STATE check=local_api status=unavailable reason=no_standard_socket"; fi
+  echo "DOCKER_NOTE local API status does not establish image registry, container runtime or application health"
 fi
 
 # ---------- 14. SSL-СЕРТИФИКАТЫ ----------
@@ -2759,9 +3420,9 @@ if has wg; then
   # redact_file ниже дополнительно подчищает эти строки на случай нестандартной сборки wg.
   run "wg show all"
 fi
-if has docker && docker ps --format '{{.Names}}' 2>/dev/null | grep -qiE 'mtproxy|3x-ui|hysteria|teamspeak'; then
+if [ "${DOCKER_RC:-1}" = 0 ] && printf '%s\n' "${DOCKER_ROWS:-}" | grep -qiE 'mtproxy|3x-ui|hysteria|teamspeak'; then
   sep "PROXY / GAME CONTAINERS (mtproxy/3x-ui/hysteria/teamspeak)"
-  docker ps --format '{{.Names}}\t{{.Status}}' | grep -iE 'mtproxy|3x-ui|hysteria|teamspeak'
+  printf '%s\n' "$DOCKER_ROWS" | grep -iE 'mtproxy|3x-ui|hysteria|teamspeak'
 fi
 
 # ---------- 16. CRON ----------
@@ -2782,10 +3443,35 @@ echo "===================================================="
 }
 
 # ---------- Сбор во временный буфер (удаляется при штатном выходе) ----------
-AUDIT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/server-audit.XXXXXXXX") || exit 1
+# Reserve a private spool on a writable filesystem with free blocks/inodes.
+# A full /tmp must not prevent diagnosing full disk/inodes. Runtime tmpfs
+# fallback is bounded by the same collection caps; never use a public filename.
+audit_spool() {
+  local base info blocks inodes dir
+  local -A tried=()
+  for base in "${TMPDIR:-/tmp}" /tmp /run /dev/shm; do
+    [[ "$base" == /* && -d "$base" && -w "$base" ]] || continue
+    [ -z "${tried[$base]+x}" ] || continue; tried[$base]=1
+    if ! has timeout; then return 1; fi
+    info=$(audit_cmd df -Pk -- "$base" 2>/dev/null | awk 'NR==2{print $4}') || continue
+    [[ "$info" =~ ^[0-9]+$ ]] || continue; blocks="$info"
+    info=$(audit_cmd df -Pi -- "$base" 2>/dev/null | awk 'NR==2{print $4}') || continue
+    [[ "$info" =~ ^[0-9]+$ ]] || continue; inodes="$info"
+    ((blocks>=16384 && inodes>=32)) || continue
+    dir=$(mktemp -d -- "$base/server-audit.XXXXXXXX") || continue
+    printf '%s\n' "$dir"; return 0
+  done
+  return 1
+}
+if ! has timeout; then
+  echo "[!] GNU-compatible timeout is required for safe bounded collection; no audit or upload performed." >&2
+  exit 2
+fi
+AUDIT_TMP=$(audit_spool) || { echo "[!] No safe report spool (need 16 MiB and 32 free inodes in TMPDIR, /tmp, /run or /dev/shm); no audit or upload performed." >&2; exit 1; }
+if [ "$(dirname "$AUDIT_TMP")" != "${TMPDIR:-/tmp}" ]; then printf '[!] Report spool fallback: %s\n' "$(dirname "$AUDIT_TMP")" >&3; fi
 RAW="$AUDIT_TMP/raw"
 FINAL="$AUDIT_TMP/final"
-cleanup() { rm -f -- "$RAW" "$FINAL" "$AUDIT_TMP/paste-delete-status" "$AUDIT_TMP/paste-payload" "$AUDIT_TMP/paste-compact" "$AUDIT_TMP/paste-response" "$AUDIT_TMP/paste-nc-error" "$AUDIT_TMP/paste-received"; rmdir -- "$AUDIT_TMP" 2>/dev/null || true; }
+cleanup() { rm -f -- "$RAW" "$FINAL" "$AUDIT_TMP/plan" "$AUDIT_TMP/summary" "$AUDIT_TMP/combined" "$AUDIT_TMP/adapt-module" "$AUDIT_TMP/adapt-facts" "$AUDIT_TMP/paste-delete-status" "$AUDIT_TMP/paste-payload" "$AUDIT_TMP/paste-compact" "$AUDIT_TMP/paste-response" "$AUDIT_TMP/paste-nc-error" "$AUDIT_TMP/paste-received"; rmdir -- "$AUDIT_TMP" 2>/dev/null || true; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -2797,9 +3483,31 @@ if [ "$MAIN_RC" -ne 0 ]; then
   echo "[!] Collection returned exit=$MAIN_RC; report may be incomplete." >> "$RAW"
 fi
 
-# Print high-priority incident sections first; explicitly flag truncation.
+# Plan from primary evidence, then collect bounded additional evidence.
+# Run in a subshell: a failed adaptive check must not discard the primary report.
+if audit_incident_plan "$RAW" > "$AUDIT_TMP/plan"; then
+  ( audit_adaptive "$AUDIT_TMP/plan" "$RAW" ) >> "$RAW" 2>&1
+  ADAPT_RC=$?
+  if [ "$ADAPT_RC" != 0 ]; then printf 'ADAPT_CHECK id=engine status=ERROR exit=%s\n' "$ADAPT_RC" >> "$RAW"; fi
+else
+  printf '\n## INCIDENT — ADAPTIVE DIAGNOSTICS\nADAPT_CHECK id=planner status=ERROR\n' >> "$RAW"
+fi
+if audit_incident_summary "$RAW" "$MAIN_RC" > "$AUDIT_TMP/summary"; then
+  # Preserve original header, then insert summary and all primary/adaptive data.
+  if { head -n 6 "$RAW" && cat "$AUDIT_TMP/summary" && tail -n +7 "$RAW"; } > "$AUDIT_TMP/combined" && [ -s "$AUDIT_TMP/combined" ]; then
+    mv -- "$AUDIT_TMP/combined" "$RAW" || echo "[!] Summary insertion failed; primary evidence retained." >&3
+  else
+    echo "[!] Summary insertion failed; primary evidence retained." >&3
+  fi
+else
+  printf '\n[!] Incident summary failed; review primary and adaptive evidence directly.\n' >> "$RAW"
+fi
+# Raw derivatives must not survive while waiting for upload consent.
+rm -f -- "$AUDIT_TMP/plan" "$AUDIT_TMP/summary" "$AUDIT_TMP/combined" "$AUDIT_TMP/adapt-module" "$AUDIT_TMP/adapt-facts"
+
+# Print high-priority incident sections first; explicitly flag opt-in truncation.
 RAW_LINES=$(wc -l < "$RAW" 2>/dev/null || echo 0)
-if [ "$RAW_LINES" -gt "$AUDIT_REPORT_LINES" ]; then
+if [ "$AUDIT_REPORT_LINES" -gt 0 ] && [ "$RAW_LINES" -gt "$AUDIT_REPORT_LINES" ]; then
   echo "[!] Report truncated: $RAW_LINES lines collected; showing $AUDIT_REPORT_LINES. Increase AUDIT_REPORT_LINES or narrow AUDIT_DOMAIN." >&3
 fi
 if ! redact_file "$RAW" "$FINAL"; then
@@ -2813,8 +3521,8 @@ echo
 echo "===================================================="
 echo "ГОТОВЫЙ ОТЧЁТ — скопируйте всё, что ниже (до финальной черты), и отправьте"
 echo "===================================================="
-head -n "$AUDIT_REPORT_LINES" "$FINAL"
-if [ "$RAW_LINES" -gt "$AUDIT_REPORT_LINES" ]; then echo "[!] REPORT TRUNCATED: $RAW_LINES collected; $AUDIT_REPORT_LINES displayed."; fi
+if [ "$AUDIT_REPORT_LINES" = 0 ]; then cat "$FINAL"; else head -n "$AUDIT_REPORT_LINES" "$FINAL"; fi
+if [ "$AUDIT_REPORT_LINES" -gt 0 ] && [ "$RAW_LINES" -gt "$AUDIT_REPORT_LINES" ]; then echo "[!] REPORT TRUNCATED: $RAW_LINES collected; $AUDIT_REPORT_LINES displayed."; fi
 echo "===================================================="
 echo "Конец отчёта. Если терминал обрезает его сверху (маленький буфер"
 echo "прокрутки в PuTTY/MobaXterm/Termius) — надёжный способ получить отчёт"
@@ -2874,6 +3582,8 @@ paste_prepare() {
       if(h ~ /TRAFFIC/)return 11
       if(h ~ /WEB STACK/)return 9
       if(h ~ /SERVICES \/ AUTOSTART/)return 7
+      if(h ~ /INCIDENT SUMMARY/)return 12
+      if(h ~ /ADAPTIVE DIAGNOSTICS/)return 8
       if(h ~ /IPC \/ KERNEL RESOURCE LIMITS/)return 6
       if(h ~ /WEB \/ PHP \/ DB ERROR|BOOT HISTORY/)return 5
       if(h ~ /CHANGE EVIDENCE|STORAGE|PHP POOLS|CPU \/ MEMORY|DATABASES/)return 3
@@ -3032,7 +3742,11 @@ paste_prepare() {
           if(t ~ /^--- /)flush_traffic()
         }
       }
-      if(t ~ /^(LIVE_CPU|LOAD_SNAPSHOT|DB_ACTIVITY|IPC_SEM|IPC_FINDING|IPC_LOG|KERNEL_LIMIT|KERNEL_FINDING) /){add(t,10);next}
+      if(t ~ /^(LIVE_CPU|LIVE_CGROUP|CGROUP_SAMPLE|LOAD_SNAPSHOT|DB_ACTIVITY|DB_LOCK_CURRENT|IPC_SEM|IPC_FINDING|IPC_LOG|KERNEL_LIMIT|KERNEL_FINDING) /){add(t,10);next}
+      if(t ~ /^DIAG_(FINDING|EVIDENCE|MISSING|COVERAGE|POLICY|NOTE|LINK) /){add(t,10);next}
+      if(t ~ /^ADAPT_(PLAN|MODULE|CHECK|TOTAL|POLICY|FACT|TRIGGER) /){add(t,9);next}
+      if(t ~ /^ADAPT_COMMAND /){add(t,7);next}
+      if(t ~ /^(PACKAGE_STATE|PACKAGE_LOCK|PACKAGE_NOTE|DOCKER_STATE|DOCKER_PROBLEMS|DOCKER_NOTE) /){add(t,9);next}
       if(t ~ /^SERVICE_FINDING /){add(t,10);next}
       if(t ~ /^SYSLOG /){add(t,7);next}
       if(t ~ /^(IPC_SEM_OWNER|IPC_OWNER_NAME) /){add(t,8);next}
@@ -3069,7 +3783,7 @@ paste_prepare() {
         # their attribution even if full logs exceed the cap.
         # Reserve the short comparison summary before numerous error rows.
         for(i=1;i<=n[s];i++){
-          if(line[s,i] !~ /^(SITE INVENTORY SHA256 |SITE SUMMARY:|SITE HEALTH:|DB INVENTORY )/)continue
+          if(line[s,i] !~ /^(SITE INVENTORY SHA256 |SITE SUMMARY:|SITE HEALTH:|DB INVENTORY |DIAG_FINDING |DIAG_COVERAGE )/)continue
           bytes=length(line[s,i])+1
           if(used+bytes<=quota){keep[s,i]=1;used+=bytes;selected++}
         }
@@ -3179,8 +3893,8 @@ if [ "${SKIP_NET:-0}" != 1 ]; then
         paste_cap="${PASTE_MAX_BYTES:-30000}"
         if [[ ! "$paste_cap" =~ ^[0-9]{4,7}$ ]] || ((10#$paste_cap<4096 || 10#$paste_cap>1048576)); then paste_cap=30000; fi
         paste_cap=$((10#$paste_cap))
-        head -n "$AUDIT_REPORT_LINES" "$FINAL" > "$PASTE_PAYLOAD"
-        if [ "${RAW_LINES:-0}" -gt "$AUDIT_REPORT_LINES" ]; then
+        if [ "$AUDIT_REPORT_LINES" = 0 ]; then cat "$FINAL" > "$PASTE_PAYLOAD"; else head -n "$AUDIT_REPORT_LINES" "$FINAL" > "$PASTE_PAYLOAD"; fi
+        if [ "$AUDIT_REPORT_LINES" -gt 0 ] && [ "${RAW_LINES:-0}" -gt "$AUDIT_REPORT_LINES" ]; then
           printf '[!] REPORT TRUNCATED: %s source lines, %s displayed.\n' "$RAW_LINES" "$AUDIT_REPORT_LINES" >> "$PASTE_PAYLOAD"
         fi
         paste_original_bytes=$(wc -c < "$PASTE_PAYLOAD")
