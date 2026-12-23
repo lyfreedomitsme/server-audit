@@ -2,6 +2,7 @@ name: Server Audit live cgroup v1 VM
 on:
   push:
     branches:
+      - 'main'
       - 'develop/v4.0.0'
     paths:
       - 'tests/cgroup_v1_vm.sh'
