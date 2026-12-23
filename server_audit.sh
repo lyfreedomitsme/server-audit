@@ -1137,6 +1137,8 @@ audit_route_pair() {
   done
   if [[ "$pretty" == *' HTTP 404 '* && "$query" == *' HTTP 200 type=application/json '* ]]; then
     printf 'APP_FINDING %s %s WordPress REST pretty path=404 but query route=200 JSON; likely rewrite/routing or intentional REST restriction; compare .htaccess and vhost rules\n' "$d" "$label"
+  elif [[ "$pretty" == *' HTTP 200 type='* && "$pretty" != *' HTTP 200 type=application/json '* && "$query" == *' HTTP 200 type=application/json '* ]]; then
+    printf 'APP_FINDING %s %s WordPress REST pretty path=200 non-JSON but query route=200 JSON; inspect routing, redirects, cache or intentional filtering\n' "$d" "$label"
   fi
   return 0
 }
@@ -1379,6 +1381,8 @@ audit_app_log_signals() {
       if(x~/table.*(crash|corrupt)|database.*corrupt/)return "database_corruption"
       if(x~/error establishing a database connection|sqlstate\[hy000\].*connection|mysql.*(connection refused|server has gone away)|database.*(connection refused|unable to connect)|too many connections/)return "database_connection"
       if(x~/access denied for user|sqlstate\[28000\]|authentication failed.*database/)return "database_auth"
+      if(x~/access denied|insufficient privilege|permission denied/ && x~/max_allowed_packet/ && x~/set[[:space:]]+(@@)?global/)return "database_global_packet_denied"
+      if(x~/access denied|insufficient privilege|permission denied/ && x~/(privilege|set[[:space:]]+(@@)?global)/ && x~/(database error|sqlstate|for query|mysql|mariadb|privilege)/)return "database_privilege"
       if(x~/wordpress database error|sqlstate\[|database query error/)return "database_query"
       if(x~/call to undefined (function|method)|class .* not found|interface .* not found|trait .* not found|cannot redeclare|failed opening required|require.*failed to open stream|cannot load.*extension|unable to load dynamic library|cannot find module|module_not_found|modulenotfounderror|no module named|importerror/)return "dependency_or_compatibility"
       if(x~/php parse error|syntax error|syntaxerror|unexpected token/)return "syntax_error"
@@ -1404,6 +1408,7 @@ audit_app_log_signals() {
       return "warning"
     }
     function component(x, m,a) {
+      if(x~/wpvivid_restore|wp_ajax_wpvivid_do_restore/)return "wordpress-plugins/wpvivid-backuprestore"
       if(match(x,/wp-content\/(plugins|mu-plugins|themes)\/[a-z0-9_.-]+/)){
         m=substr(x,RSTART,RLENGTH);split(m,a,"/");return "wordpress-" a[2] "/" a[3]}
       if(match(x,/vendor\/[a-z0-9_.-]+\/[a-z0-9_.-]+/))return "composer-" substr(x,RSTART,RLENGTH)
@@ -1449,7 +1454,7 @@ audit_app_log_signals() {
         for(k in hits){split(k,a,SUBSEP);rank=sev_rank(a[2])*100000+hits[k];if(rank>score||(rank==score&&k<best)){score=rank;best=k}}
         if(best=="")break
         split(best,a,SUBSEP)
-        printf "APP_COMPONENT_ERROR source=%s domain=%s component=%s severity=%s category=%s count=%d (log path association; not proven root cause)\n",f,domain,a[1],a[2],a[3],hits[best]
+        printf "APP_COMPONENT_ERROR source=%s domain=%s component=%s severity=%s category=%s count=%d (log path or signature association; not proven root cause)\n",f,domain,a[1],a[2],a[3],hits[best]
         delete hits[best]
       }
       for(k in stack){if(++seen_stack>3)break;printf "APP_STACK_MENTION source=%s domain=%s component=%s count=%d (stack frame only; not culprit proof)\n",f,domain,k,stack[k]}
@@ -2321,7 +2326,7 @@ audit_incident_plan() {
     sec ~ /STORAGE \/ MEMORY|DISK \/ INODES/ && /^\[!\] (filesystem|inode usage)/ {add("disk","filesystem or inode pressure")}
     sec ~ /STORAGE \/ MEMORY|DISK \/ INODES/ && $1~/^\// && $5~/^[0-9]+%$/ && $5+0>=90 {add("disk","filesystem usage >=90%")}
     sec ~ /BOOT HISTORY/ && /Out of memory: Killed process|oom-kill|nf_conntrack.*table full/ {if($0~/conntrack/)add("network","historical conntrack saturation");else add("resources","historical OOM signal");add("history","retained kernel error")}
-    sec ~ /WEB \/ PHP \/ DB ERROR/ && /^APP_ERROR / && $0~/category=(database_missing_table|database_connection)/ {add("database","sampled application database error")}
+    sec ~ /WEB \/ PHP \/ DB ERROR/ && /^APP_ERROR / && $0~/category=(database_missing_table|database_connection|database_global_packet_denied|database_privilege)( |$)/ {add("database","sampled application database error")}
     sec ~ /WEB \/ PHP \/ DB ERROR/ && /max_children|server reached MaxRequestWorkers/ {add("web","sampled worker saturation signal");add("resources","sampled worker saturation signal")}
     sec ~ /WEB \/ PHP \/ DB ERROR/ && /upstream timed out|connect\(\) failed.*upstream|upstream prematurely closed/ {add("web","sampled upstream error")}
     END{
@@ -2450,7 +2455,7 @@ audit_adapt_module() {
       bin=$(audit_bin /www/server/mysql/bin/mariadb /www/server/mysql/bin/mysql mariadb mysql || true)
       if [ -n "$bin" ]; then
         audit_adapt_cmd db_status "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Threads_running','Max_used_connections','Aborted_connects','Innodb_row_lock_current_waits','Innodb_row_lock_waits','Innodb_row_lock_time','Slow_queries','Uptime')"
-        audit_adapt_cmd db_limits "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('max_connections','innodb_lock_wait_timeout','wait_timeout')"
+        audit_adapt_cmd db_limits "$bin" --protocol=socket --connect-timeout=3 --batch --skip-column-names -e "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('max_connections','innodb_lock_wait_timeout','wait_timeout','max_allowed_packet')"
         # Select only an advertised fixed table. Capture a bounded read once.
         local tables="" discovery=""
         # This command executes in a subshell, so account for it in the parent.
@@ -2689,7 +2694,10 @@ audit_incident_summary() {
     sec ~ /LIVE LOAD/ && /^DB_LOCK_CURRENT [0-9]+$/ {db_primary=$2}
     sec ~ /STORAGE \/ MEMORY|DISK \/ INODES/ && /^\[!\] (filesystem|inode usage)/ {disk++;if($0~/inode usage/)inode++;else blocks++;if(disk<=8)dl[disk]=$0}
     sec ~ /IPC \/ KERNEL/ && /^KERNEL_FINDING / {kernel++;if(kernel<=3)kl[kernel]=$0}
-    sec ~ /CONTROL PANEL/ && /^PANEL / && $0~/\[TIMEOUT\]|\[CONNECT FAILURE\]|\[TLS FAILURE\]|HTTP 5[0-9][0-9]/ {panel++}
+    sec ~ /CONTROL PANEL/ && /^PANEL / && $0~/\[TIMEOUT\]|\[CONNECT FAILURE\]|\[TLS FAILURE\]|HTTP 5[0-9][0-9]/ {if($0~/ TLS_VERIFY /&&$0~/\[TLS FAILURE\]/)panel_tls++;else panel++}
+    sec ~ /WEB \/ PHP \/ DB ERROR/ && /^APP_ERROR / && val("category")~/^(database_global_packet_denied|database_privilege|database_auth|database_missing_table|database_connection|database_query|database_corruption)$/ {app_db++;if(app_db<=8)app_db_rows[app_db]="domain=" val("domain") " category=" val("category") " sampled_lines=" val("count");if(val("category")=="database_global_packet_denied")app_packet++}
+    sec ~ /WEB STACK/ && /^APP_FINDING / && /WordPress REST pretty path=/ {rest++;if(rest<=5)rest_rows[rest]=$0}
+    sec ~ /WEB STACK/ && /^APP_SUMMARY / {app_cap=val("cap")+0}
     sec ~ /BOOT HISTORY/ && /Out of memory: Killed process|oom-kill/ {oom++}
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_MODULE / {if(val("status")=="START")started++;else if(val("status")=="END")ended++;else if(val("status")=="SKIPPED")mskip++}
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_CHECK / {st=val("status");if(st=="OK")ok++;else if(st=="SKIPPED")skip++;else if(st=="ERROR"||st=="TIMEOUT")err++}
@@ -2743,11 +2751,15 @@ audit_incident_summary() {
       if(net_count){finding("network_counters","INFO","observed","Kernel TCP/IP error or retransmit counters increased during short sample");for(i=1;i<=net_count&&i<=5;i++)evidence("network_counters","ADAPTIVE",net[i]);missing("network_counters","Compare rates, interface counters and external endpoint measurements before attributing packet loss")}
       if(disk){finding("storage_pressure","HIGH","observed","Filesystem or inode pressure");evidence("storage_pressure","STORAGE","block warnings=" blocks+0 " inode warnings=" inode+0);for(i=1;i<=disk&&i<=8;i++)evidence("storage_pressure","STORAGE",dl[i])}
       if(kernel){finding("kernel_limits","HIGH","observed","Kernel capacity warning");for(i=1;i<=kernel&&i<=3;i++)evidence("kernel_limits","IPC",kl[i])}
-      if(panel){finding("panel_response","WARNING","observed","Panel HTTP/TLS transport or server error");evidence("panel_response","PANEL","affected probe rows=" panel);missing("panel_response","TLS name mismatch by IP and historical logs do not establish panel outage")}
+      if(panel){finding("panel_response","WARNING","observed","Panel HTTP/TLS transport or server error");evidence("panel_response","PANEL","affected probe rows=" panel);missing("panel_response","Verify local response and configured panel hostname")}
+      if(panel_tls){finding("panel_tls_verification","WARNING","observed","Panel certificate verification failed; not proof of panel outage");evidence("panel_tls_verification","PANEL","affected verification rows=" panel_tls);missing("panel_tls_verification","Check certificate trust and configured hostname; compare local HTTP response")}
+      if(app_db){finding("application_database_errors","WARNING","historical","Database errors in bounded application/database log samples");for(i=1;i<=app_db&&i<=8;i++)evidence("application_database_errors","APP_LOG",app_db_rows[i]);missing("application_database_errors","Verify timestamps, current DB state and affected operation; not proof of current outage")}
+      if(app_packet){finding("database_global_packet_denied","WARNING","historical","Application attempted a privileged global max_allowed_packet change");evidence("database_global_packet_denied","APP_LOG","affected source rows=" app_packet);missing("database_global_packet_denied","Compare current global max_allowed_packet with application requirements; do not grant SUPER or change global settings automatically")}
+      if(rest){finding("wordpress_rest_routing","WARNING","observed","WordPress REST path and query endpoint responses differ");for(i=1;i<=rest&&i<=5;i++)evidence("wordpress_rest_routing","WEB",rest_rows[i]);missing("wordpress_rest_routing","Inspect routing, cache and intentional access restrictions; HTTP content type is not full functional verification")}
       if(oom){finding("historical_oom","WARNING","historical","OOM-related lines in retained boot logs");evidence("historical_oom","BOOT","matching lines=" oom " (not unique events)")}
       if(!n)print "DIAG_NOTE No configured rule matched available evidence; not a clean bill of health."
-      printf "DIAG_COVERAGE primary_exit=%s ipc_sample=%s cpu_sample=%s sites=%d sites_not_checked=%d adaptive_started=%d adaptive_ended=%d adaptive_modules_skipped=%d checks_ok=%d checks_skipped=%d checks_error_or_timeout=%d\n",rc,ipc?"yes":"no",cpu_seen?"yes":"no",sites,site_skip,started,ended,mskip,ok,skip,err
-      if(rc!=0||skip||err||mskip||site_skip||started!=ended||!ipc||!cpu_seen||mode=="quick")print "DIAG_MISSING coverage: incomplete or intentionally limited checks; see individual statuses and full report."
+      printf "DIAG_COVERAGE primary_exit=%s ipc_sample=%s cpu_sample=%s sites=%d sites_not_checked=%d app_routes_skipped_by_cap=%d adaptive_started=%d adaptive_ended=%d adaptive_modules_skipped=%d checks_ok=%d checks_skipped=%d checks_error_or_timeout=%d\n",rc,ipc?"yes":"no",cpu_seen?"yes":"no",sites,site_skip,app_cap,started,ended,mskip,ok,skip,err
+      if(rc!=0||skip||err||mskip||site_skip||app_cap||started!=ended||!ipc||!cpu_seen||mode=="quick")print "DIAG_MISSING coverage: incomplete or intentionally limited checks; see individual statuses and full report."
       print "DIAG_NOTE Summary is not a substitute for source logs, live verification or administrator judgement."
       print "===================================================="
     }' "$1"
@@ -2778,7 +2790,7 @@ audit_quick_primary() {
 
 main_audit() {
 audit_detect
-echo "SERVER AUDIT REPORT v4.0.0-beta.5"
+echo "SERVER AUDIT REPORT v4.0.0-beta.6"
 echo "Bash: $BASH_VERSION (mode=$AUDIT_BASH_MODE)"
 echo "HTTP client pinning: $AUDIT_CURL_MODE"
 echo "History: last $AUDIT_HISTORY_DAYS days, current and previous retained boot; target: ${AUDIT_DOMAIN:-auto}; path: ${AUDIT_PATH:-auto}"
