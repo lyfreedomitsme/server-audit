@@ -305,3 +305,52 @@ absent "$out" 'DIAG_FINDING'
 contains "$out" 'DIAG_MISSING packages'
 contains "$out" 'DIAG_MISSING docker'
 echo 'PASS: healthy, failed, unavailable and explicit package/Docker diagnosis'
+
+# Regression: historical WP restore errors must survive successful root probes.
+AUDIT_MODE=auto
+AUDIT_FOCUS=
+app_log=$(audit_app_log_signals /fixture/site.error.log site.test <<'LOG'
+WordPress database error Access denied; you need (at least one of) the SUPER privilege(s) for this operation for query set global max_allowed_packet=33554432 made by WPvivid_Restore_DB_2->restore_db
+WordPress database error Access denied; you need (at least one of) the SUPER privilege(s) for this operation for query SET GLOBAL max_allowed_packet=33554432 made by wp_ajax_wpvivid_do_restore_2
+Access denied for user 'dbuser'@'localhost'
+LOG
+)
+contains "$app_log" 'category=database_global_packet_denied count=2'
+contains "$app_log" 'component=wordpress-plugins/wpvivid-backuprestore'
+contains "$app_log" 'category=database_auth count=1'
+absent "$app_log" '33554432'
+absent "$app_log" 'dbuser'
+{
+  printf '%s\n' '## INCIDENT — CONTROL PANEL / HTTP API / TLS' \
+    'PANEL HestiaCP LOCAL https://127.0.0.1:8083/ => HTTP 302 [REDIRECT (destination not checked)]' \
+    'PANEL HestiaCP TLS_VERIFY https://127.0.0.1:8083/ => HTTP 000 [TLS FAILURE]' \
+    '## INCIDENT — WEB STACK / VHOST ROUTING / UPSTREAM HEALTH' \
+    'SITE RESULT site.test http=301 https=200' \
+    'APP_FINDING site.test FRONT WordPress REST pretty path=200 non-JSON but query route=200 JSON' \
+    'APP_SUMMARY automatic WordPress route probes=5 skipped by app-site cap=7; explicit target prioritized; no login POSTs' \
+    '## INCIDENT — WEB / PHP / DB ERROR LOGS'
+  printf '%s\n' "$app_log"
+} > "$tmp/app-restore"
+out=$(audit_incident_summary "$tmp/app-restore" 0)
+contains "$out" 'id=panel_tls_verification severity=WARNING confidence=observed'
+absent "$out" 'id=panel_response'
+absent "$out" 'id=web_health'
+contains "$out" 'id=application_database_errors severity=WARNING confidence=historical'
+contains "$out" 'id=database_global_packet_denied severity=WARNING confidence=historical'
+contains "$out" 'domain=site.test category=database_global_packet_denied sampled_lines=2'
+contains "$out" 'id=wordpress_rest_routing'
+contains "$out" 'app_routes_skipped_by_cap=7'
+contains "$(audit_incident_plan "$tmp/app-restore")" $'database\t'
+(
+  audit_route_http() {
+    case "$6" in
+      /wp-json/) printf 'APP_ROUTE site.test FRONT https /wp-json/ HTTP 200 type=text/html [OK]\n';;
+      '/index.php?rest_route=/') printf 'APP_ROUTE site.test FRONT https /index.php?rest_route=/ HTTP 200 type=application/json [OK]\n';;
+    esac
+  }
+  AUDIT_DOMAIN=
+  AUDIT_PATH=
+  AUDIT_HTTP_BUDGET=60
+  contains "$(audit_route_pair FRONT https site.test 127.0.0.1 443 1 "$SECONDS")" 'pretty path=200 non-JSON but query route=200 JSON'
+)
+echo 'PASS: restore privilege classification, historical summary, panel TLS distinction, REST mismatch and coverage'
