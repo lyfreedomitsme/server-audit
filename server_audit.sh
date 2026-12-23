@@ -406,7 +406,7 @@ if [ -n "$AUDIT_DOMAIN" ] && ! audit_domain_ok "$AUDIT_DOMAIN"; then
 fi
 AUDIT_DOMAIN=${AUDIT_DOMAIN,,}
 AUDIT_PATH="${AUDIT_PATH:-}"
-AUDIT_APP_SITES=$(audit_number "${AUDIT_APP_SITES:-5}" 5 30)
+AUDIT_APP_SITES=$(audit_number "${AUDIT_APP_SITES:-10}" 10 30)
 
 audit_site_order() {
   # Read rows "primary name", "alias name", "target name". Deduplicate,
@@ -1127,9 +1127,11 @@ audit_route_pair() {
   local label="$1" scheme="$2" d="$3" ip="$4" port="$5" wp="$6" start="$7" p out pretty="" query=""
   local -a paths=()
   [ "$wp" = 1 ] && paths+=(/wp-json/ '/index.php?rest_route=/')
+  # Login GET only for the explicit target. Never submit credentials or follow redirects.
+  [ "$wp" = 1 ] && [ "$d" = "$AUDIT_DOMAIN" ] && paths+=(/wp-login.php)
   [ "$d" = "$AUDIT_DOMAIN" ] && [ -n "$AUDIT_PATH" ] && paths+=("$AUDIT_PATH")
   for p in "${paths[@]}"; do
-    if ((SECONDS-start>=AUDIT_HTTP_BUDGET)); then printf 'APP_ROUTE %s %s %s => NOT CHECKED (HTTP time budget)\n' "$d" "$label" "$p"; break; fi
+    if ((SECONDS-start>=AUDIT_HTTP_BUDGET)); then printf 'APP_ROUTE %s %s %s => NOT CHECKED (HTTP time budget)\n' "$d" "$label" "$p"; continue; fi
     out=$(audit_route_http "$label" "$scheme" "$d" "$ip" "$port" "$p")
     printf '%s\n' "$out"
     [ "$p" = /wp-json/ ] && pretty="$out"
@@ -1258,7 +1260,7 @@ audit_web() {
   echo "HTTP limits: names=$AUDIT_MAX_SITES budget=${AUDIT_HTTP_BUDGET}s per_request=${AUDIT_HTTP_TIMEOUT}s (budget checked between sites; bounded requests may finish later)"
   echo "--- Application metadata (read-only; no config secrets, no PHP execution) ---"
   local meta_count=0
-  declare -A app_wordpress=()
+  declare -A app_wordpress=() app_inventory_root=()
   declare -ga AUDIT_APP_LOG_PATHS=()
   declare -gA AUDIT_APP_LOG_DOMAIN=()
   for d in "${AUDIT_DISCOVERED_DOMAINS[@]}"; do
@@ -1280,7 +1282,13 @@ audit_web() {
       audit_register_app_logs "$d" "$root"
       if [ -f "$root/wp-includes/version.php" ] && [ -f "$root/wp-load.php" ]; then
         app_wordpress["$d"]=1
-        audit_wp_inventory "$d" "$root"
+        # Shared document roots share static inventory, not HTTP health.
+        if [ -n "${app_inventory_root[$root]:-}" ]; then
+          printf 'APP_INVENTORY_SHARED %s with=%s (same document-root path; HTTP checks remain independent)\n' "$d" "${app_inventory_root[$root]}"
+        else
+          app_inventory_root["$root"]="$d"
+          audit_wp_inventory "$d" "$root"
+        fi
       fi
     fi
   done
@@ -1426,6 +1434,12 @@ audit_app_log_signals() {
         if(match(x,/wp-content\/plugins\/[a-z0-9_-]+/)){p=substr(x,RSTART,RLENGTH);sub(/^.*\//,"",p);plugins[p]=1}
       }
       if(c=="routing")routing++
+      if(c=="database_global_packet_denied"){
+        if(match(x,/max_allowed_packet[[:space:]]*=[[:space:]]*[0-9]+/)){
+          p=substr(x,RSTART,RLENGTH);sub(/^.*=[[:space:]]*/,"",p)
+          if(length(p)<=10&&p+0>0&&p+0<=1073741824&&p+0>packet_max)packet_max=p+0
+        }
+      }
       if(c=="database_missing_table")db++
       if(c=="missing_file")script++
       if(c=="permission")permission++
@@ -1439,6 +1453,7 @@ audit_app_log_signals() {
     END{
       if(captcha){p="";for(k in plugins)p=p (p?",":"") k;printf "APP_LOG %s captcha_signals=%d plugins=%s (sampled; authentication failure cause unknown)\n",f,captcha,(p?p:"unknown")}
       if(routing||db||script||permission)printf "APP_LOG %s routing_signals=%d missing_table_signals=%d missing_script_signals=%d permission_signals=%d (sampled; may be intentional requests)\n",f,routing,db,script,permission
+      if(packet_max>0)printf "APP_DB_PACKET domain=%s requested_max_bytes=%.0f (sampled denied SET GLOBAL; not proof of required setting)\n",domain,packet_max
       # Rank fatal/error categories ahead of noisy notices. Fixed output cap;
       # report counts only, never bodies, query values, credentials or traces.
       for(i=1;i<=8;i++){
@@ -2327,6 +2342,7 @@ audit_incident_plan() {
     sec ~ /STORAGE \/ MEMORY|DISK \/ INODES/ && $1~/^\// && $5~/^[0-9]+%$/ && $5+0>=90 {add("disk","filesystem usage >=90%")}
     sec ~ /BOOT HISTORY/ && /Out of memory: Killed process|oom-kill|nf_conntrack.*table full/ {if($0~/conntrack/)add("network","historical conntrack saturation");else add("resources","historical OOM signal");add("history","retained kernel error")}
     sec ~ /WEB \/ PHP \/ DB ERROR/ && /^APP_ERROR / && $0~/category=(database_missing_table|database_connection|database_global_packet_denied|database_privilege)( |$)/ {add("database","sampled application database error")}
+    sec ~ /WEB \/ PHP \/ DB ERROR/ && /^APP_DB_PACKET / {add("database","sampled denied global packet setting")}
     sec ~ /WEB \/ PHP \/ DB ERROR/ && /max_children|server reached MaxRequestWorkers/ {add("web","sampled worker saturation signal");add("resources","sampled worker saturation signal")}
     sec ~ /WEB \/ PHP \/ DB ERROR/ && /upstream timed out|connect\(\) failed.*upstream|upstream prematurely closed/ {add("web","sampled upstream error")}
     END{
@@ -2600,7 +2616,7 @@ audit_adapt_facts() {
         if(loaded)for(i=1;i<=nr;i++)if(row[i]~/^(ActiveState|SubState|Result)=[a-z-]+$/)emit("service_" seenid ".service",row[i])
       }
       if(id=="db_status"||id=="db_limits"){
-        for(i=1;i<=nr;i++){split(row[i],a,/[[:space:]]+/);if(a[1]~/^(Threads_connected|Threads_running|Max_used_connections|Innodb_row_lock_current_waits|Innodb_row_lock_waits|Innodb_row_lock_time|Slow_queries|max_connections|Uptime)$/&&a[2]~/^[0-9]+$/)emit("db_" a[1],a[2])}
+        for(i=1;i<=nr;i++){split(row[i],a,/[[:space:]]+/);if(a[1]~/^(Threads_connected|Threads_running|Max_used_connections|Innodb_row_lock_current_waits|Innodb_row_lock_waits|Innodb_row_lock_time|Slow_queries|max_connections|max_allowed_packet|Uptime)$/&&a[2]~/^[0-9]+$/)emit("db_" a[1],a[2])}
       }
       if(id=="db_waits_legacy"||id=="db_waits_modern"){if(nr==1&&row[1]~/^[0-9]+$/)emit(id,row[1])}
       if(id=="repeat_vmstat"){
@@ -2698,6 +2714,9 @@ audit_incident_summary() {
     sec ~ /WEB \/ PHP \/ DB ERROR/ && /^APP_ERROR / && val("category")~/^(database_global_packet_denied|database_privilege|database_auth|database_missing_table|database_connection|database_query|database_corruption)$/ {app_db++;if(app_db<=8)app_db_rows[app_db]="domain=" val("domain") " category=" val("category") " sampled_lines=" val("count");if(val("category")=="database_global_packet_denied")app_packet++}
     sec ~ /WEB STACK/ && /^APP_FINDING / && /WordPress REST pretty path=/ {rest++;if(rest<=5)rest_rows[rest]=$0}
     sec ~ /WEB STACK/ && /^APP_SUMMARY / {app_cap=val("cap")+0}
+    sec ~ /WEB STACK/ && /^APP_ROUTE / && /NOT CHECKED/ {app_route_missing++}
+    sec ~ /WEB \/ PHP \/ DB ERROR/ && /^APP_DB_PACKET / && val("requested_max_bytes")~/^[0-9]+$/ {if(val("requested_max_bytes")+0>packet_requested)packet_requested=val("requested_max_bytes")+0}
+    sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_FACT db_max_allowed_packet=[0-9]+$/ {packet_current=val("db_max_allowed_packet")}
     sec ~ /BOOT HISTORY/ && /Out of memory: Killed process|oom-kill/ {oom++}
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_MODULE / {if(val("status")=="START")started++;else if(val("status")=="END")ended++;else if(val("status")=="SKIPPED")mskip++}
     sec ~ /ADAPTIVE DIAGNOSTICS/ && /^ADAPT_CHECK / {st=val("status");if(st=="OK")ok++;else if(st=="SKIPPED")skip++;else if(st=="ERROR"||st=="TIMEOUT")err++}
@@ -2754,12 +2773,21 @@ audit_incident_summary() {
       if(panel){finding("panel_response","WARNING","observed","Panel HTTP/TLS transport or server error");evidence("panel_response","PANEL","affected probe rows=" panel);missing("panel_response","Verify local response and configured panel hostname")}
       if(panel_tls){finding("panel_tls_verification","WARNING","observed","Panel certificate verification failed; not proof of panel outage");evidence("panel_tls_verification","PANEL","affected verification rows=" panel_tls);missing("panel_tls_verification","Check certificate trust and configured hostname; compare local HTTP response")}
       if(app_db){finding("application_database_errors","WARNING","historical","Database errors in bounded application/database log samples");for(i=1;i<=app_db&&i<=8;i++)evidence("application_database_errors","APP_LOG",app_db_rows[i]);missing("application_database_errors","Verify timestamps, current DB state and affected operation; not proof of current outage")}
-      if(app_packet){finding("database_global_packet_denied","WARNING","historical","Application attempted a privileged global max_allowed_packet change");evidence("database_global_packet_denied","APP_LOG","affected source rows=" app_packet);missing("database_global_packet_denied","Compare current global max_allowed_packet with application requirements; do not grant SUPER or change global settings automatically")}
+      if(app_packet||packet_requested){
+        finding("database_global_packet_denied","WARNING","historical","Application attempted a privileged global max_allowed_packet change")
+        if(app_packet)evidence("database_global_packet_denied","APP_LOG","affected source rows=" app_packet)
+        if(packet_requested>0)evidence("database_global_packet_denied","APP_LOG",sprintf("sampled requested maximum bytes=%.0f",packet_requested))
+        if(packet_current!=""){
+          evidence("database_global_packet_denied","ADAPTIVE","current global max_allowed_packet bytes=" packet_current)
+          if(packet_requested>0)evidence("database_global_packet_denied","COMPARISON",(packet_current+0<packet_requested?"current limit below sampled requested maximum":"current limit meets or exceeds sampled requested maximum"))
+        }
+        missing("database_global_packet_denied","Verify application requirements and restore outcome; do not grant SUPER or change global settings automatically")
+      }
       if(rest){finding("wordpress_rest_routing","WARNING","observed","WordPress REST path and query endpoint responses differ");for(i=1;i<=rest&&i<=5;i++)evidence("wordpress_rest_routing","WEB",rest_rows[i]);missing("wordpress_rest_routing","Inspect routing, cache and intentional access restrictions; HTTP content type is not full functional verification")}
       if(oom){finding("historical_oom","WARNING","historical","OOM-related lines in retained boot logs");evidence("historical_oom","BOOT","matching lines=" oom " (not unique events)")}
       if(!n)print "DIAG_NOTE No configured rule matched available evidence; not a clean bill of health."
-      printf "DIAG_COVERAGE primary_exit=%s ipc_sample=%s cpu_sample=%s sites=%d sites_not_checked=%d app_routes_skipped_by_cap=%d adaptive_started=%d adaptive_ended=%d adaptive_modules_skipped=%d checks_ok=%d checks_skipped=%d checks_error_or_timeout=%d\n",rc,ipc?"yes":"no",cpu_seen?"yes":"no",sites,site_skip,app_cap,started,ended,mskip,ok,skip,err
-      if(rc!=0||skip||err||mskip||site_skip||app_cap||started!=ended||!ipc||!cpu_seen||mode=="quick")print "DIAG_MISSING coverage: incomplete or intentionally limited checks; see individual statuses and full report."
+      printf "DIAG_COVERAGE primary_exit=%s ipc_sample=%s cpu_sample=%s sites=%d sites_not_checked=%d app_routes_skipped_by_cap=%d app_route_probes_not_checked=%d adaptive_started=%d adaptive_ended=%d adaptive_modules_skipped=%d checks_ok=%d checks_skipped=%d checks_error_or_timeout=%d\n",rc,ipc?"yes":"no",cpu_seen?"yes":"no",sites,site_skip,app_cap,app_route_missing,started,ended,mskip,ok,skip,err
+      if(rc!=0||skip||err||mskip||site_skip||app_cap||app_route_missing||started!=ended||!ipc||!cpu_seen||mode=="quick")print "DIAG_MISSING coverage: incomplete or intentionally limited checks; see individual statuses and full report."
       print "DIAG_NOTE Summary is not a substitute for source logs, live verification or administrator judgement."
       print "===================================================="
     }' "$1"
@@ -2790,7 +2818,7 @@ audit_quick_primary() {
 
 main_audit() {
 audit_detect
-echo "SERVER AUDIT REPORT v4.0.0-beta.6"
+echo "SERVER AUDIT REPORT v4.0.0"
 echo "Bash: $BASH_VERSION (mode=$AUDIT_BASH_MODE)"
 echo "HTTP client pinning: $AUDIT_CURL_MODE"
 echo "History: last $AUDIT_HISTORY_DAYS days, current and previous retained boot; target: ${AUDIT_DOMAIN:-auto}; path: ${AUDIT_PATH:-auto}"
@@ -3500,7 +3528,7 @@ echo "Конец отчёта. Если терминал обрезает его
 echo "прокрутки в PuTTY/MobaXterm/Termius) — надёжный способ получить отчёт"
 echo "целиком: запустите эту же команду с ЛОКАЛЬНОГО терминала (не внутри"
 echo "уже открытой сессии на сервере) с перенаправлением в файл у себя:"
-echo "  ssh root@IP_СЕРВЕРА 'curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/develop/v4.0.0/server_audit.sh | PASTE=0 bash' > report.txt"
+echo "  ssh root@IP_СЕРВЕРА 'curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/main/server_audit.sh | PASTE=0 bash' > report.txt"
 echo "Файл report.txt появится у вас на компьютере целиком, без обрезаний."
 echo "===================================================="
 
