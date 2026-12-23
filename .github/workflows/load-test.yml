@@ -2,6 +2,7 @@ name: Server Audit isolated load test
 on:
   push:
     branches:
+      - 'main'
       - 'develop/v4.0.0'
     paths:
       - 'server_audit.sh'
