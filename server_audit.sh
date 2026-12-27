@@ -2976,7 +2976,7 @@ audit_quick_primary() {
 
 main_audit() {
 audit_detect
-echo "SERVER AUDIT REPORT v4.1.0-test"
+echo "SERVER AUDIT REPORT v4.1.0"
 echo "Bash: $BASH_VERSION (mode=$AUDIT_BASH_MODE)"
 echo "HTTP client pinning: $AUDIT_CURL_MODE"
 echo "History: last $AUDIT_HISTORY_DAYS days, current and previous retained boot; target: ${AUDIT_DOMAIN:-auto}; path: ${AUDIT_PATH:-auto}"
