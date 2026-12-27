@@ -1,0 +1,14 @@
+name: AI permission evidence regression
+on:
+  push:
+    branches: [main, v4.1.0-ai-evidence]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  permission-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo bash tests/ai_permission_evidence.sh
