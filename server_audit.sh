@@ -2839,6 +2839,12 @@ audit_incident_summary() {
     sec ~ /SERVICES \/ AUTOSTART/ && /^--- [A-Za-z0-9@_.-]+\.service ---$/ {svc=$2;next}
     sec ~ /SERVICES \/ AUTOSTART/ && /^ActiveState=/ && svc~/^(httpd|apache2)\.service$/ {if($0=="ActiveState=active")apache_active=1;else if($0=="ActiveState=failed")apache_bad=1}
     sec ~ /SERVICES \/ AUTOSTART/ && /^SERVICE_FINDING /{services++;if($2~/^(httpd|apache2)\./)apache_bad=1}
+    sec ~ /WEB STACK/ && /^FRONT https?:\/\// && /curl: \(52\)|curl\/timeout exit=52/ {empty_reply++}
+    sec ~ /WEB STACK/ && /^BACKEND https?:\/\// && /=> .*HTTP 403( |$)/ {backend403++}
+    sec ~ /FILESYSTEM ACCESS EVIDENCE/ && /^FS_SITE / {fs_signal[val("domain")]=val("signal")}
+    sec ~ /FILESYSTEM ACCESS EVIDENCE/ && /^FS_FACT / && val("root_has_no_execute_bits")=="yes" {fs_n++;if(fs_n<=12)fs_rows[fs_n]=$0 " signal=" fs_signal[val("domain")]}
+    sec ~ /FILESYSTEM ACCESS EVIDENCE/ && /^FS_ACCESS / && val("exit")=="0" && val("traverse")=="no" {fs_denied++;if(fs_denied<=12)fs_access[fs_denied]=$0}
+    sec ~ /FILESYSTEM ACCESS EVIDENCE/ && /^FS_COVERAGE / {fs_coverage=$0}
     sec ~ /WEB STACK/ && /^SITE RESULT /{sites++;if($0~/=(5[0-9][0-9]|000|ORIGIN_UNKNOWN)([\/ ]|$)|FAILURE|TIMEOUT/||($0~/http=NO_LISTENER/&&$0~/https=NO_LISTENER/)) {badsite++;if(badsite<=5)site[badsite]=$0};if($0~/NOT_CHECKED/)site_skip++}
     sec ~ /WEB STACK/ && /=> NO MATCHING LISTENER|=> NO UNIX SOCKET|=> SOCKET EXISTS BUT NOT LISTENING/ {backends++}
     sec ~ /PACKAGE MANAGER/ && /^PACKAGE_STATE / {if($0~/status=(needs_review|error|busy)( |$)/){pkg++;if(pkg<=5)pk[pkg]=$0}else if($0~/status=unavailable/)pkg_skip++}
@@ -2899,6 +2905,13 @@ audit_incident_summary() {
       if(docker_bad||docker_problems){finding("docker_health","WARNING","observed","Local Docker API or reported container state requires attention");if(docker_state!="")evidence("docker_health","DOCKER",docker_state);if(docker_problems)evidence("docker_health","DOCKER","restarting/unhealthy containers=" docker_problems);missing("docker_health","Registry access and successful container creation not tested")}
       if(pkg_skip)print "DIAG_MISSING packages: package check unavailable or timed out"
       if(docker_state~/status=unavailable/)print "DIAG_MISSING docker: standard local daemon socket unavailable; rootless/custom endpoint not checked"
+      if(fs_n||fs_denied){
+        finding("filesystem_access","HIGH","observed","Live document-root mode or worker-account traversal evidence; correlate with domain HTTP status and logs")
+        for(i=1;i<=fs_n&&i<=12;i++)evidence("filesystem_access","FS",fs_rows[i])
+        for(i=1;i<=fs_denied&&i<=12;i++)evidence("filesystem_access","FS",fs_access[i])
+      }
+      if(fs_coverage!="")evidence("filesystem_access","FS",fs_coverage)
+      if(empty_reply||backend403)printf "DIAG_EVIDENCE id=web_response_layers source=WEB: frontend_empty_reply_probes=%d backend_http403_probes=%d (different layers; local empty reply is not proof of public outage or return 444)\n",empty_reply+0,backend403+0
       if(services){finding("service_state","HIGH","observed","Service failure/restart loop detected");evidence("service_state","SERVICES","findings=" services)}
       if(backends||badsite){finding("web_health","HIGH","observed","Site/upstream checks require attention; root cause not established");evidence("web_health","WEB","bad site rows=" badsite+0 " missing upstream rows=" backends+0);for(i=1;i<=badsite&&i<=5;i++)evidence("web_health","WEB",site[i]);missing("web_health","Check vhost mapping, backend response, and current application errors")}
       if(cpu_seen&&(cpu>=80||io>=15||steal>=10||blocked>=1)){finding("runtime_pressure","WARNING","observed","Short CPU/IO sample exceeds heuristic threshold");evidence("runtime_pressure","LIVE",cpu_line);missing("runtime_pressure","Compare repeated samples, process metrics and historical workload")}
@@ -3728,6 +3741,7 @@ paste_prepare() {
     function section_weight(h) {
       if(h ~ /CONTROL PANEL|PACKAGE MANAGER|FIREWALL \/ SAVED VS LIVE/)return 8
       if(h ~ /TRAFFIC/)return 11
+      if(h ~ /FILESYSTEM ACCESS EVIDENCE/)return 10
       if(h ~ /WEB STACK/)return 9
       if(h ~ /SERVICES \/ AUTOSTART/)return 7
       if(h ~ /INCIDENT SUMMARY/)return 12
