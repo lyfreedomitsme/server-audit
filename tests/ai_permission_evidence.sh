@@ -8,7 +8,7 @@ if [ "$(id -u)" != 0 ]; then echo "Run this fixture as root in CI or a disposabl
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 chmod 755 "$tmp"
-uid=$(id -u nobody)
+fixture_uid=$(id -u nobody)
 mkdir "$tmp/bad" "$tmp/good" "$tmp/parent" "$tmp/parent/site" "$tmp/transport"
 touch "$tmp/bad/.htaccess" "$tmp/good/.htaccess" "$tmp/parent/site/.htaccess"
 chmod 755 "$tmp/good" "$tmp/parent/site" "$tmp/transport"
@@ -25,7 +25,7 @@ AUDIT_DOMAIN=bad.example
 # Fixture emulates an observed non-root httpd worker, other commands real.
 eval "$(declare -f audit_fs_cmd | sed '1s/audit_fs_cmd/audit_fs_real_cmd/')"
 audit_fs_cmd() {
-  if [ "$1" = ps ]; then printf '%s httpd\n' "$uid"; else audit_fs_real_cmd "$@"; fi
+  if [ "$1" = ps ]; then printf '%s httpd\n' "$fixture_uid"; else audit_fs_real_cmd "$@"; fi
 }
 cat > "$tmp/report" <<EOF
 ## INCIDENT — WEB STACK / VHOST ROUTING / UPSTREAM HEALTH
@@ -56,8 +56,8 @@ grep -F "first_blocked_path=$tmp/bad" "$tmp/output"
 grep -F "first_blocked_path=$tmp/parent" "$tmp/output"
 grep -E 'FS_ACCESS domain=good\.example .*exit=0 traverse=yes .*htaccess=readable' "$tmp/output"
 grep -F 'FS_SHARED domain=www.bad.example evidence_domain=bad.example' "$tmp/output"
-! grep -F 'FS_SITE domain=transport.example' "$tmp/output"
-! grep -F 'FS_FACT domain=good.example' "$tmp/output"
+if grep -F 'FS_SITE domain=transport.example' "$tmp/output"; then exit 1; fi
+if grep -F 'FS_FACT domain=good.example' "$tmp/output"; then exit 1; fi
 grep -F 'FS_COVERAGE checked=3 skipped=0' "$tmp/output"
 test "$(stat -c %a "$tmp/bad")" = 644
 test "$(stat -c %a "$tmp/parent")" = 700
