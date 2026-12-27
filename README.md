@@ -1,6 +1,6 @@
-# Server Audit v4.0.0
+# Server Audit v4.1.0
 
-**Основная и единственная поддерживаемая версия — v4.0.0 (`main`).** Предыдущие версии больше не развиваются. Проверки остаются диагностическими, без автоматического изменения конфигурации сервера.
+**Основная и единственная поддерживаемая версия — v4.1.0 (`main`).** Предыдущие версии больше не развиваются. Проверки остаются диагностическими, без автоматического изменения конфигурации сервера.
 
 Универсальная диагностика Linux-сервера для технической поддержки. Один
 Bash-скрипт без установки обязательных зависимостей: определяет доступный стек, собирает
@@ -40,12 +40,12 @@ ssh root@SERVER_IP 'curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/
 его на чувствительные данные. Повторный запуск после восстановления даёт
 второй снимок состояния, но скрипт не сохраняет первый снимок сам.
 
-## v4.1.0-test — AI-first filesystem evidence
+## v4.1.0 — AI-first filesystem evidence
 
-Экспериментальная ветка `v4.1.0-ai-evidence`; стабильная версия в `main` пока остаётся v4.0.0.
+Начиная с v4.1.0, приоритет — проверяемые факты для анализа нейросетью, а не автоматическое исправление.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/v4.1.0-ai-evidence/server_audit.sh | AUDIT_DOMAIN=example.com PASTE=0 bash
+curl -fsSL https://raw.githubusercontent.com/lyfreedomitsme/server-audit/main/server_audit.sh | AUDIT_DOMAIN=example.com PASTE=0 bash
 ```
 
 - HTTP 403 (фронт, бэкенд или public) и сигналы permission denied в привязанных к доменам логах запускают сбор дополнительных фактов о DocumentRoot.
