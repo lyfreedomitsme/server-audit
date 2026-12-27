@@ -2715,16 +2715,18 @@ audit_fs_evidence() {
     sec~/WEB \/ PHP \/ DB ERROR/ && /^APP_LOG / {
       f=$2;sub(/^.*\//,"",f)
       if($0~/permission_signals=[1-9][0-9]*( |$)/){
-        sub(/(\.error\.log|-error_log|\.error_log)$/,"",f);log[f]=1
+        sub(/(\.error\.log|-error_log|\.error_log)$/,"",f);perm_log[f]=1
       }
     }
     END{
       for(d in roots){
-        if(!deny[d]&&!log[d])continue
-        reason=(deny[d]&&log[d]?"http403+permission_log":(deny[d]?"http403":"permission_log"))
-        printf "%d\t%s\t%s\t%s\t%s\n",(d==target?0:(deny[d]&&log[d]?1:2)),d,sources[d],roots[d],reason
+        if(!deny[d]&&!perm_log[d])continue
+        reason=(deny[d]&&perm_log[d]?"http403+permission_log":(deny[d]?"http403":"permission_log"))
+        printf "%d\t%s\t%s\t%s\t%s\n",(d==target?0:(deny[d]&&perm_log[d]?1:2)),d,sources[d],roots[d],reason
       }
     }' "$primary" | sort -t $'\t' -k1,1n -k2,2)
+  rc=$?
+  if [ "$rc" != 0 ]; then printf 'FS_COVERAGE status=error reason=candidate_parser exit=%s\n' "$rc"; return "$rc"; fi
   if [ -z "$candidates" ]; then echo "FS_COVERAGE checked=0 skipped=0 reason=no_matching_http_or_log_signal"; return 0; fi
   if has getenforce; then
     selinux=$(audit_fs_cmd getenforce); rc=$?
