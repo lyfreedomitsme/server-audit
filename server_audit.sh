@@ -2680,6 +2680,151 @@ audit_adaptive() {
   printf 'ADAPT_TOTAL modules_started=%s commands_started=%s\n' "$modules" "$AUDIT_ADAPT_COUNT"
 }
 
+
+# AI-first permission evidence: use primary HTTP/log observations, then collect
+# bounded live metadata. No changes, no recursive traversal, no application code.
+audit_fs_cmd() {
+  local remain=$((fs_deadline-SECONDS)) limit
+  if ((remain<=0)); then echo 'budget exhausted'; return 125; fi
+  limit=$((remain<8?remain:8))
+  timeout -k 1s "${limit}s" "$@" </dev/null 2>&1
+}
+
+audit_fs_evidence() {
+  local primary="$1" fs_deadline=$((SECONDS+75))
+  local d source root signal priority checked=0 skipped=0 uid comm account u out rc mode p
+  local selinux=unknown
+  local -a parents=() identities=()
+  local -A seen=() users=()
+  sep "INCIDENT — FILESYSTEM ACCESS EVIDENCE"
+  echo "FS_POLICY budget=75s root_cap=12 worker_identity_cap=4 scope=read-only; configured roots are on-disk candidates; account tests do not reproduce service namespaces or SELinux domains"
+  # Associate explicit domain 403s and sampled error-log permissions with
+  # APP_ROOT. Do not treat 000 alone, a missing .htaccess, or a log hit alone
+  # as proof of a permission fault. Target first, correlated symptoms second.
+  local candidates
+  candidates=$(awk -v target="$AUDIT_DOMAIN" '
+    /^## /{sec=$0;next}
+    sec~/WEB STACK/ && /^APP_ROOT / {
+      d=$2; s=$3;sub(/^source=/,"",s);p=$0;sub(/^.* path=/,"",p)
+      roots[d]=p;sources[d]=s
+    }
+    sec~/WEB STACK/ && /^(FRONT|BACKEND|PUBLIC) https?:\/\// && /=> .*HTTP 403( |$)/ {
+      d=$2;sub(/^https?:\/\//,"",d);sub(/\/.*$/,"",d);deny[d]=1
+    }
+    sec~/WEB STACK/ && /^SITE RESULT / && /=(403)([\/ ]|$)/ {deny[$3]=1}
+    sec~/WEB \/ PHP \/ DB ERROR/ && /^APP_LOG / {
+      f=$2;sub(/^.*\//,"",f)
+      if($0~/permission_signals=[1-9][0-9]*( |$)/){
+        sub(/(\.error\.log|-error_log|\.error_log)$/,"",f);perm_log[f]=1
+      }
+    }
+    END{
+      for(d in roots){
+        if(!deny[d]&&!perm_log[d])continue
+        reason=(deny[d]&&perm_log[d]?"http403+permission_log":(deny[d]?"http403":"permission_log"))
+        printf "%d\t%s\t%s\t%s\t%s\n",(d==target?0:(deny[d]&&perm_log[d]?1:2)),d,sources[d],roots[d],reason
+      }
+    }' "$primary" | sort -t $'\t' -k1,1n -k2,2)
+  rc=$?
+  if [ "$rc" != 0 ]; then printf 'FS_COVERAGE status=error reason=candidate_parser exit=%s\n' "$rc"; return "$rc"; fi
+  if [ -z "$candidates" ]; then echo "FS_COVERAGE checked=0 skipped=0 reason=no_matching_http_or_log_signal"; return 0; fi
+  if has getenforce; then
+    selinux=$(audit_fs_cmd getenforce); rc=$?
+    [ "$rc" = 0 ] || selinux=unknown
+  fi
+  printf 'FS_ENV selinux=%s uid=%s\n' "$selinux" "$(id -u)"
+  # Identify actual non-root worker accounts, not assumed distro defaults.
+  # Numeric EUID prevents truncated usernames; group sets may differ from
+  # the live worker, so these are account-level checks only.
+  out=$(audit_fs_cmd ps -eo euid=,comm=); rc=$?
+  if [ "$rc" = 0 ]; then
+    while read -r uid comm; do
+      [[ "$uid" =~ ^[0-9]+$ && "$uid" != 0 && "$comm" =~ ^(nginx|apache2|httpd|httpd\.worker|lshttpd|litespeed|openlitespeed)$ ]] || continue
+      printf 'FS_WORKER uid=%s process=%s\n' "$uid" "$comm"
+      [ -z "${users[$uid]+x}" ] || continue
+      users[$uid]=1
+      if ((${#identities[@]}<4)); then identities+=("$uid"); fi
+    done < <(printf '%s\n' "$out" | sort -u)
+  else echo "FS_WORKER status=unavailable"; fi
+  printf 'FS_WORKER_COVERAGE discovered=%s selected=%s\n' "${#users[@]}" ${#identities[@]}
+  while IFS=$'\t' read -r priority d source root signal; do
+    audit_domain_ok "$d" || continue
+    printf 'FS_SITE domain=%s root_source=%s signal=%s path=%s\n' "$d" "$source" "$signal" "$root"
+    if [[ "$root" != /* || "$root" = / || "$root" =~ [[:cntrl:]] ]]; then
+      printf 'FS_SKIP domain=%s reason=unknown_or_unsafe_root\n' "$d"; ((skipped+=1)); continue
+    fi
+    if [ -n "${seen[$root]:-}" ]; then
+      printf 'FS_SHARED domain=%s evidence_domain=%s\n' "$d" "${seen[$root]}"; continue
+    fi
+    if ((checked>=12 || SECONDS>=fs_deadline)); then
+      printf 'FS_SKIP domain=%s reason=budget_or_root_cap\n' "$d"; ((skipped+=1)); continue
+    fi
+    seen[$root]="$d"; ((checked+=1))
+    out=$(audit_fs_cmd stat -Lc 'mode=%a owner=%U group=%G uid=%u gid=%g type=%F ctime=%z' -- "$root"); rc=$?
+    printf 'FS_ROOT domain=%s exit=%s %s\n' "$d" "$rc" "$out"
+    if [ "$rc" = 0 ]; then
+      mode="${out#mode=}"; mode="${mode%% *}"
+      if [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 0111)==0 )); then
+        printf 'FS_FACT domain=%s root_has_no_execute_bits=yes mode=%s\n' "$d" "$mode"
+      fi
+    fi
+    out=$(audit_fs_cmd stat -Lc 'mode=%a owner=%U group=%G type=%F' -- "$root/.htaccess"); rc=$?
+    printf 'FS_HTACCESS domain=%s exit=%s %s\n' "$d" "$rc" "$out"
+    if has namei; then
+      out=$(audit_fs_cmd namei -l -- "$root/.htaccess"); rc=$?
+      printf 'FS_CHECK domain=%s kind=path_chain exit=%s\n' "$d" "$rc"
+      printf '%s\n' "$out" | awk -v d="$d" 'NR<=48{print "FS_PATH domain=" d " " $0} END{if(NR>48)print "FS_PATH domain=" d " truncated=yes"}'
+    else printf 'FS_CHECK domain=%s kind=path_chain status=unavailable\n' "$d"; fi
+    parents=(); p="$root"
+    while [[ "$p" = /* && "$p" != / ]] && ((${#parents[@]}<24)); do
+      parents+=("$p"); p="${p%/*}"; [ -n "$p" ] || p=/
+    done
+    if has getfacl; then
+      out=$(audit_fs_cmd getfacl -p -- / "${parents[@]}"); rc=$?
+      printf 'FS_CHECK domain=%s kind=directory_acl exit=%s chain_complete=%s\n' "$d" "$rc" "$([ "$p" = / ] && echo yes || echo no)"
+      # Keep extended ACL and effective masks only; basic modes are in namei.
+      printf '%s\n' "$out" | awk -v d="$d" '/^# file: /{f=$0;next} /^(user:[^:]+:|group:[^:]+:|mask:|default:)/{if(++n<=64)print "FS_ACL domain=" d " " f " " $0} END{if(n==0)print "FS_ACL domain=" d " extended_entries=none_in_output";if(n>64)print "FS_ACL domain=" d " truncated=yes"}'
+      if [ "$rc" != 0 ]; then printf 'FS_ACL domain=%s detail=%s\n' "$d" "$(printf '%s\n' "$out" | tail -n 1)"; fi
+      out=$(audit_fs_cmd getfacl -p -- "$root/.htaccess"); rc=$?
+      printf 'FS_CHECK domain=%s kind=htaccess_acl exit=%s\n' "$d" "$rc"
+      printf '%s\n' "$out" | awk -v d="$d" '/^(user:[^:]+:|group:[^:]+:|mask:|default:)/{if(++n<=24)print "FS_HTACCESS_ACL domain=" d " " $0} END{if(n>24)print "FS_HTACCESS_ACL domain=" d " truncated=yes"}'
+    else printf 'FS_CHECK domain=%s kind=acl status=unavailable\n' "$d"; fi
+    if [[ "$selinux" = Enforcing || "$selinux" = Permissive ]]; then
+      out=$(audit_fs_cmd ls -Zd -- "${parents[@]}" "$root/.htaccess"); rc=$?
+      printf 'FS_CHECK domain=%s kind=selinux_labels exit=%s\n' "$d" "$rc"
+      printf '%s\n' "$out" | awk -v d="$d" 'NR<=26{print "FS_SELINUX domain=" d " " $0}'
+    fi
+    if [ "$(id -u)" != 0 ] || ! has runuser || ! has getent || ((${#identities[@]}==0)); then
+      printf 'FS_ACCESS domain=%s status=not_checked reason=requires_root_runuser_and_worker_account\n' "$d"; continue
+    fi
+    for uid in "${identities[@]}"; do
+      account=$(audit_fs_cmd getent passwd "$uid"); rc=$?
+      u="${account%%:*}"
+      if [ "$rc" != 0 ] || [[ ! "$u" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*[$]?$ ]]; then
+        printf 'FS_ACCESS domain=%s uid=%s status=account_unresolved\n' "$d" "$uid"; continue
+      fi
+      # Constant shell code; path passed as an argument, never interpreted.
+      out=$(audit_fs_cmd runuser -u "$u" -- /bin/sh -c '
+        d=$1
+        if [ -x "$d" ]; then traverse=yes; else traverse=no; fi
+        if [ -r "$d" ]; then list_read=yes; else list_read=no; fi
+        if [ "$traverse" = no ]; then htaccess=unknown_due_to_traverse
+        elif [ ! -e "$d/.htaccess" ] && [ ! -L "$d/.htaccess" ]; then htaccess=absent_or_not_visible
+        elif [ -r "$d/.htaccess" ]; then htaccess=readable; else htaccess=not_readable; fi
+        p=$d; blocked=
+        while [ "$p" != / ] && [ -n "$p" ]; do
+          if [ ! -x "$p" ]; then blocked=$p; fi
+          p=${p%/*}; [ -n "$p" ] || p=/
+        done
+        printf "traverse=%s list_read=%s htaccess=%s first_blocked_path=%s\n" "$traverse" "$list_read" "$htaccess" "${blocked:-none}"
+      ' sh "$root"); rc=$?
+      printf 'FS_ACCESS domain=%s uid=%s user=%s exit=%s %s\n' "$d" "$uid" "$u" "$rc" "$out"
+    done
+  done <<< "$candidates"
+  printf 'FS_COVERAGE checked=%s skipped=%s elapsed_budget_remaining=%s\n' "$checked" "$skipped" "$((fs_deadline-SECONDS))"
+}
+
+
 # Evidence summary is additive. Rules are conservative: historic log samples
 # are not treated as fresh incidents, absence of evidence is not healthy.
 audit_incident_summary() {
@@ -2696,6 +2841,12 @@ audit_incident_summary() {
     sec ~ /SERVICES \/ AUTOSTART/ && /^--- [A-Za-z0-9@_.-]+\.service ---$/ {svc=$2;next}
     sec ~ /SERVICES \/ AUTOSTART/ && /^ActiveState=/ && svc~/^(httpd|apache2)\.service$/ {if($0=="ActiveState=active")apache_active=1;else if($0=="ActiveState=failed")apache_bad=1}
     sec ~ /SERVICES \/ AUTOSTART/ && /^SERVICE_FINDING /{services++;if($2~/^(httpd|apache2)\./)apache_bad=1}
+    sec ~ /WEB STACK/ && /^FRONT https?:\/\// && /curl: \(52\)|curl\/timeout exit=52/ {empty_reply++}
+    sec ~ /WEB STACK/ && /^BACKEND https?:\/\// && /=> .*HTTP 403( |$)/ {backend403++}
+    sec ~ /FILESYSTEM ACCESS EVIDENCE/ && /^FS_SITE / {fs_signal[val("domain")]=val("signal")}
+    sec ~ /FILESYSTEM ACCESS EVIDENCE/ && /^FS_FACT / && val("root_has_no_execute_bits")=="yes" {fs_n++;if(fs_n<=12)fs_rows[fs_n]=$0 " signal=" fs_signal[val("domain")]}
+    sec ~ /FILESYSTEM ACCESS EVIDENCE/ && /^FS_ACCESS / && val("exit")=="0" && val("traverse")=="no" {fs_denied++;if(fs_denied<=12)fs_access[fs_denied]=$0}
+    sec ~ /FILESYSTEM ACCESS EVIDENCE/ && /^FS_COVERAGE / {fs_coverage=$0}
     sec ~ /WEB STACK/ && /^SITE RESULT /{sites++;if($0~/=(5[0-9][0-9]|000|ORIGIN_UNKNOWN)([\/ ]|$)|FAILURE|TIMEOUT/||($0~/http=NO_LISTENER/&&$0~/https=NO_LISTENER/)) {badsite++;if(badsite<=5)site[badsite]=$0};if($0~/NOT_CHECKED/)site_skip++}
     sec ~ /WEB STACK/ && /=> NO MATCHING LISTENER|=> NO UNIX SOCKET|=> SOCKET EXISTS BUT NOT LISTENING/ {backends++}
     sec ~ /PACKAGE MANAGER/ && /^PACKAGE_STATE / {if($0~/status=(needs_review|error|busy)( |$)/){pkg++;if(pkg<=5)pk[pkg]=$0}else if($0~/status=unavailable/)pkg_skip++}
@@ -2756,6 +2907,13 @@ audit_incident_summary() {
       if(docker_bad||docker_problems){finding("docker_health","WARNING","observed","Local Docker API or reported container state requires attention");if(docker_state!="")evidence("docker_health","DOCKER",docker_state);if(docker_problems)evidence("docker_health","DOCKER","restarting/unhealthy containers=" docker_problems);missing("docker_health","Registry access and successful container creation not tested")}
       if(pkg_skip)print "DIAG_MISSING packages: package check unavailable or timed out"
       if(docker_state~/status=unavailable/)print "DIAG_MISSING docker: standard local daemon socket unavailable; rootless/custom endpoint not checked"
+      if(fs_n||fs_denied){
+        finding("filesystem_access","HIGH","observed","Live document-root mode or worker-account traversal evidence; correlate with domain HTTP status and logs")
+        for(i=1;i<=fs_n&&i<=12;i++)evidence("filesystem_access","FS",fs_rows[i])
+        for(i=1;i<=fs_denied&&i<=12;i++)evidence("filesystem_access","FS",fs_access[i])
+      }
+      if(fs_coverage!="")evidence("filesystem_access","FS",fs_coverage)
+      if(empty_reply||backend403)printf "DIAG_EVIDENCE id=web_response_layers source=WEB: frontend_empty_reply_probes=%d backend_http403_probes=%d (different layers; local empty reply is not proof of public outage or return 444)\n",empty_reply+0,backend403+0
       if(services){finding("service_state","HIGH","observed","Service failure/restart loop detected");evidence("service_state","SERVICES","findings=" services)}
       if(backends||badsite){finding("web_health","HIGH","observed","Site/upstream checks require attention; root cause not established");evidence("web_health","WEB","bad site rows=" badsite+0 " missing upstream rows=" backends+0);for(i=1;i<=badsite&&i<=5;i++)evidence("web_health","WEB",site[i]);missing("web_health","Check vhost mapping, backend response, and current application errors")}
       if(cpu_seen&&(cpu>=80||io>=15||steal>=10||blocked>=1)){finding("runtime_pressure","WARNING","observed","Short CPU/IO sample exceeds heuristic threshold");evidence("runtime_pressure","LIVE",cpu_line);missing("runtime_pressure","Compare repeated samples, process metrics and historical workload")}
@@ -2818,7 +2976,7 @@ audit_quick_primary() {
 
 main_audit() {
 audit_detect
-echo "SERVER AUDIT REPORT v4.0.0"
+echo "SERVER AUDIT REPORT v4.1.0"
 echo "Bash: $BASH_VERSION (mode=$AUDIT_BASH_MODE)"
 echo "HTTP client pinning: $AUDIT_CURL_MODE"
 echo "History: last $AUDIT_HISTORY_DAYS days, current and previous retained boot; target: ${AUDIT_DOMAIN:-auto}; path: ${AUDIT_PATH:-auto}"
@@ -3483,6 +3641,11 @@ if [ "$MAIN_RC" -ne 0 ]; then
   echo "[!] Collection returned exit=$MAIN_RC; report may be incomplete." >> "$RAW"
 fi
 
+# Collect incident-specific evidence before generic adaptive diagnostics.
+( audit_fs_evidence "$RAW" ) >> "$RAW" 2>&1
+FS_RC=$?
+if [ "$FS_RC" != 0 ]; then printf 'FS_COVERAGE status=error exit=%s\n' "$FS_RC" >> "$RAW"; fi
+
 # Plan from primary evidence, then collect bounded additional evidence.
 # Run in a subshell: a failed adaptive check must not discard the primary report.
 if audit_incident_plan "$RAW" > "$AUDIT_TMP/plan"; then
@@ -3580,6 +3743,7 @@ paste_prepare() {
     function section_weight(h) {
       if(h ~ /CONTROL PANEL|PACKAGE MANAGER|FIREWALL \/ SAVED VS LIVE/)return 8
       if(h ~ /TRAFFIC/)return 11
+      if(h ~ /FILESYSTEM ACCESS EVIDENCE/)return 10
       if(h ~ /WEB STACK/)return 9
       if(h ~ /SERVICES \/ AUTOSTART/)return 7
       if(h ~ /INCIDENT SUMMARY/)return 12
@@ -3743,6 +3907,8 @@ paste_prepare() {
         }
       }
       if(t ~ /^(LIVE_CPU|LIVE_CGROUP|CGROUP_SAMPLE|LOAD_SNAPSHOT|DB_ACTIVITY|DB_LOCK_CURRENT|IPC_SEM|IPC_FINDING|IPC_LOG|KERNEL_LIMIT|KERNEL_FINDING) /){add(t,10);next}
+      if(t ~ /^FS_(SITE|ROOT|FACT|HTACCESS|ACCESS|COVERAGE|SHARED|SKIP|ENV|WORKER_COVERAGE) /){add(t,10);next}
+      if(t ~ /^FS_(PATH|ACL|HTACCESS_ACL|SELINUX|CHECK|WORKER|POLICY) /){add(t,8);next}
       if(t ~ /^DIAG_(FINDING|EVIDENCE|MISSING|COVERAGE|POLICY|NOTE|LINK) /){add(t,10);next}
       if(t ~ /^ADAPT_(PLAN|MODULE|CHECK|TOTAL|POLICY|FACT|TRIGGER) /){add(t,9);next}
       if(t ~ /^ADAPT_COMMAND /){add(t,7);next}
