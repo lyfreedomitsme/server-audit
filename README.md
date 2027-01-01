@@ -1,5 +1,10 @@
 # Server Audit v4.1.0
 
+**English overview** · [Contributing and tests](CONTRIBUTING.md) · [MIT license](LICENSE)
+
+Server Audit is a single Bash script for Linux support engineers. It collects incident history and service, resource, and filesystem diagnostics for human or AI-assisted review. It does not automatically repair the server. Review the script before running it as root. Set `PASTE=0` to disable public paste prompts and inspect reports for sensitive information before sharing.
+
+
 **Основная и единственная поддерживаемая версия — v4.1.0 (`main`).** Предыдущие версии больше не развиваются. Проверки остаются диагностическими, без автоматического изменения конфигурации сервера.
 
 Универсальная диагностика Linux-сервера для технической поддержки. Один
